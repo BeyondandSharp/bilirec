@@ -141,12 +141,12 @@ type BufferedStreamWriterOptions = func(*BufferedStreamWriterProcessor)
 
 type FlushEvent struct {
 	Duration time.Duration
-	Kind     string // "periodic" | "close"
+	Kind     rw.FlushSyncKind
 }
 
 type SyncEvent struct {
 	Duration time.Duration
-	Kind     string // "periodic" | "close"
+	Kind     rw.FlushSyncKind
 }
 
 type EnqueueWaitEvent struct {
@@ -301,14 +301,14 @@ func (w *BufferedStreamWriterProcessor) Close() error {
 			if w.flvMetadata != nil {
 				w.flvMetadata.finalize(w)
 			}
-			w.emitFlush(time.Since(flushStart), "close")
+			w.emitFlush(time.Since(flushStart), rw.FlushKindClose)
 			if file := w.file.Load(); file != nil {
 				syncStart := time.Now()
 				w.locker.Lock()
 				if err := file.Sync(); err != nil {
 					w.logger.Warnf("同步文件失败：%v", err)
 				} else {
-					w.emitSync(time.Since(syncStart), "close")
+					w.emitSync(time.Since(syncStart), rw.FlushKindClose)
 				}
 				w.locker.Unlock()
 			}
@@ -478,14 +478,14 @@ func (w *BufferedStreamWriterProcessor) addWrittenBytes(n int) {
 	}
 }
 
-func (w *BufferedStreamWriterProcessor) emitFlush(d time.Duration, kind string) {
+func (w *BufferedStreamWriterProcessor) emitFlush(d time.Duration, kind rw.FlushSyncKind) {
 	if w.onFlush == nil {
 		return
 	}
 	w.onFlush(FlushEvent{Duration: d, Kind: kind})
 }
 
-func (w *BufferedStreamWriterProcessor) emitSync(d time.Duration, kind string) {
+func (w *BufferedStreamWriterProcessor) emitSync(d time.Duration, kind rw.FlushSyncKind) {
 	if w.onSync == nil {
 		return
 	}
@@ -517,7 +517,7 @@ func (w *BufferedStreamWriterProcessor) doPeriodicFlush() {
 		w.flvMetadata.maybePatch(w, time.Now(), false)
 	}
 	flushCost := time.Since(flushStart)
-	w.emitFlush(flushCost, "periodic")
+	w.emitFlush(flushCost, rw.FlushKindPeriodic)
 	if flushCost > defaultSlowFlushWarnThreshold {
 		w.logger.Warnf("周期性 flush 较慢：耗时=%s", flushCost)
 	}
@@ -593,7 +593,7 @@ func (w *BufferedStreamWriterProcessor) doPeriodicFsync() {
 		return
 	}
 	syncCost := time.Since(syncStart)
-	w.emitSync(syncCost, "periodic")
+	w.emitSync(syncCost, rw.FlushKindPeriodic)
 	if syncCost > slowSyncWarnThreshold {
 		w.logger.Warnf("周期性 sync 较慢：耗时=%s", syncCost)
 	}

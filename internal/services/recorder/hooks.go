@@ -7,6 +7,7 @@ import (
 	"github.com/bilirec/bilirec/internal/processors"
 	rs "github.com/bilirec/bilirec/internal/record_strategies"
 	"github.com/bilirec/bilirec/pkg/flv"
+	"github.com/bilirec/bilirec/pkg/rw"
 	"github.com/bilirec/bilirec/pkg/updatecheck"
 )
 
@@ -66,12 +67,12 @@ func (r *Service) pipelineHooks(roomID int, info *Info) rs.PipelineHooks {
 			sess.AddBytesWritten(n)
 		},
 		OnFlush: func(ev processors.FlushEvent) {
-			if ev.Kind != "close" && ev.Duration > slowFlushMetricThreshold {
+			if ev.Kind != rw.FlushKindClose && ev.Duration > slowFlushMetricThreshold {
 				sess.RecordSlowFlush()
 			}
 		},
 		OnSync: func(ev processors.SyncEvent) {
-			if ev.Kind != "close" && ev.Duration > slowSyncMetricThreshold {
+			if ev.Kind != rw.FlushKindClose && ev.Duration > slowSyncMetricThreshold {
 				sess.RecordSlowSync()
 			}
 		},
