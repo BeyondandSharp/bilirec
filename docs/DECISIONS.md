@@ -440,3 +440,77 @@ false` 保持旧行为。
 通过；目标包 `pkg/flv`、`pkg/hls`、`internal/processors`、`internal/services/danmaku`、
 `internal/services/recorder`、`internal/modules/metrics`、`internal/services/expose` 通过；
 `go mod why github.com/pion/dtls/v3` 显示不再需要。
+
+## D027 (2026-12-15, Lead) — 按计划回移 upstream v0.5.0 的 A / C / B 三个批次
+
+按 `docs/PLAN-UPSTREAM-V0.5.0.md` 执行，Lead 负责审核与提交，成员只改文件不动索引
+（D002）。三个批次各一个提交，顺序为 A → C → B（后一批在前一批审核提交后才派发，
+避免 `go.mod` 与 `errors.go` 的重叠写入）。
+
+### A — 惯用法小重构 + `file_converter` 修复（`47aab96`）
+
+- 20 个与 v0.4.1 字节一致的文件直接覆盖为 v0.5.0，逐个 `cmp` 复核字节一致；未覆盖
+  `utils/fp.go` 与告警链文件（`pkg/hls/stream_loop.go`、`stream/{stream,hls}.go`、
+  `notify/notify.go`、`metrics/*`）。
+- `file_converter`：输入路径无扩展名时返回错误，不再 panic。
+- `errors.go`：改用标准库 `errors.AsType`。`github.com/pkg/errors` 未彻底消失，
+  在 `go.mod` 中降为 `// indirect`——`CuteReimu/bilibili/v2` 与 `frp` 仍传递依赖它，
+  上游 v0.5.0 的 `go.mod` 同样是 indirect。
+- `pkg/rw` 新增 `FlushSyncKind`（`FlushKindPeriodic` / `FlushKindClose`），
+  `buffered_stream_writer.go` 与 `recorder/hooks.go` 的 `Kind` 由字符串改为类型。
+  该文件在 fork 中原本已存在，计划里写的“新增”不准确。
+- 未移植上游在 v0.5.0 对 `buffered_stream_writer.go` 的入队逻辑重构（`enqueue` 与
+  `enqueueWaitMinReportBytes`），不在 A.2 范围内，该文件仍与上游分歧。
+
+### C — 账号登出 + auth 并发模型（`2ca6d2d`）
+
+- 采用上游 `auth.go` / `auth_login.go` / `auth_logout.go` / `auth_test.go` /
+  `controllers/auth/auth.go`，新增 `POST /auth/bilibili/logout`（匿名 400、登录或
+  登出进行中 409）；登出不调用 B 站远端登出、不停止录制。
+- `bilibili.go` 手工合并：上游 `authOp` / `credMu` / `credEpoch` 与 fork 的
+  `authFailureMu` / `authFailureReporter` / `cn01ProbeTimeout` 并存。
+- 保留 fork 增量：4 处 `reportAuthFailure` 调用（启动加载后、登录后、预加载后取账号
+  信息失败，以及 cookie 刷新失败）、`authStageStartupAccountInfo` /
+  `authStageCookieRefresh` 两个常量、`TestAuthFailureReporter`。与上游 v0.5.0 的 diff
+  逐文件核对后只剩这些增量。
+- 按 CONTRIBUTING 用 swag 重新生成了 `docs/`（`/auth/bilibili/logout` 已包含）；
+  `docs/docs.go`、`swagger.json`、`swagger.yaml` 被 `.gitignore` 忽略，不进提交。
+
+### B — sonic → `encoding/json/v2`（`3536b77`，保留）
+
+- `pkg/logger/encoder.go`、`internal/services/danmaku/parse_json.go`、
+  `benchmark_test.go` 与 v0.5.0 字节一致；`format_jsonl.go` 以上游为基底，保留 fork 的
+  `SupportsRaw` / `AppendRaw` / `jsonlRawLine` 与 `uid` 字段。`Data` 字段在 json/v2
+  下实测可用，仍用 `json.RawMessage`，未改 `jsontext.Value`。
+- `go mod tidy` 移除 `bytedance/sonic`、`sonic/loader`、`bytedance/gopkg`、
+  `cloudwego/base64x` 及 `twitchyliquid64/golang-asm`、`golang.org/x/arch`。
+- **输出格式变化**：go 1.27.5 下 sonic 本就回退到 `encoding/json`，其 `EncodeInto`
+  自带换行，导致 JSONL 每条记录后多一个空行、logger 反射字段末尾也带换行。改用
+  json/v2 后每条记录只有一个换行。Lead 在 HEAD 临时工作树与工作树各跑一次探针对比：
+  JSON 载荷、键集合、零值省略、`uid`、转义（`<>&` 不转义、U+2028/U+2029 转义）逐字节
+  相同，仅行尾换行数不同。`web/src/lib/danmaku-parse.ts` 逐行 trim 后解析，兼容。
+- 基准（`BenchmarkJSONLMarshalLibs`，`-count=5` 中位数）：Marshal 1181→828 ns/op；
+  MarshalWrite（生产路径）978→740 ns/op、544→384 B/op、4→2 allocs/op。Lead 自测
+  `-count=3` 为 825→712 ns/op、4→2 allocs/op。均无回退，未触及 20% 阈值。
+  仓库没有 `pkg/logger` 基准，成员在 `/tmp` 副本里用临时基准测得 `AppendReflected`
+  465→321 ns/op，该数据未进工作树。
+- 若将来 Go 版本降到 1.26 及以下，sonic 会走原生汇编路径，本次的性能对比结论不再
+  适用。
+
+### 验证
+
+- 三批合并后均通过 `gofmt -l`（无输出）、`go build ./...`、`go vet ./...`、
+  `go test -short -count=1 -timeout 20m ./...`；批次 C 另跑
+  `./internal/modules/bilibili/... ./internal/controllers/auth/... ./internal/services/webhook/...`。
+- `pkg/flv` 的 GC 效率用例（`realtime_fixer_test.go` 期望 >75%）为偶发波动：批次 A
+  审核时首次跑出 71% 失败，单独复跑两次通过；后续两批全量测试中该包均通过。
+- 本机 `~/.config/go/env` 设了 `GOSUMDB=off`，go 1.27.5 工具链切换会报
+  “checksum database disabled”，所有 go 命令需加 `GOSUMDB=sum.golang.org`。
+
+### 遗留
+
+- 批次 C 的 5 项手工验证需要真实登录态，本环境未执行：登出后 `/auth/bilibili/status`
+  回到 idle、凭据文件删除与 live 客户端 cookie 清空、登录中登出 409 / 匿名 400、登出后
+  webhook 的 `AccountAuthFailed` 不误报、登出不影响进行中的录制。
+- 前端账号菜单的「退出登录」入口（计划 C.2.6，可选）未做，目前只有后端路由。
+- `docs/PLAN-UPSTREAM-V0.5.0.md` 仍是未跟踪文件，未随本批次提交。
