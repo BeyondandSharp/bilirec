@@ -19,6 +19,8 @@
     of the web upstream's `.cursor/` rules.
   - To re-sync: fetch upstream `main` and merge the desired release tag into `dev`;
     resolve conflicts in favor of the fork's deploy/CI layout, then update this file.
+  - 2026-12-14: `v0.5.0` 未整 tag merge；只回移了安全与录制正确性 P0-P1（见
+    `docs/DECISIONS.md` D026），pinned tag 仍为 `v0.4.1`。
 
 - Reference sources (read-only, NOT distributed, gitignored under `refs/`):
   - https://github.com/BililiveRecorder/BililiveRecorder — GPL-3.0-only; FLV repair behavior reference.

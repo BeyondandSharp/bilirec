@@ -411,3 +411,32 @@ false` 保持旧行为。
   的短测试通过；
 - `go vet ./...` 通过（若本机 Go 版本对历史代码有既存告警，以 build/test 为准记录）。
 - 未新增依赖，`go.mod`/`go.sum` 未变化。
+
+## D026 (2026-12-14, Lead) — 回移 upstream v0.5.0 的 P0-P1
+
+未整 tag merge v0.5.0（其包含 metrics alerts、auth logout、Swagger UI 移除等产品改动）；
+按安全与录制正确性回移：
+
+- **P0 安全**：Go `1.26.10` → `1.27.5`；`frp v0.68.1` → `v0.72.1`（移除
+  pion/dtls 依赖链，覆盖 CVE-2026-135388/CVE-2026-135389）；`klauspost/compress`
+  `v1.18.7` → `v1.20.5`（CVE-2026-116591）。同步 `deploy/upstream.Dockerfile` 的
+  builder 到 `golang:1.27.5-alpine`。
+- **P1 录制修复**：
+  - `e7f2997`：FLV 序列头/脚本 tag 不再污染媒体时钟，回绕后的 rebound 不误报；
+  - `a990cc4`：HLS fMP4 向后 `tfdt` 不再计为丢失；
+  - `a990cc4`/`73c995a`：writer 入队等待只在真正阻塞且估算 backlog ≥1MiB 时上报；
+  - `8c8e079`：弹幕 JSONL 的 SC/礼物/舰长行补 `uid`。
+
+### FLV 与录播姬逻辑核对
+
+录播姬 `refs/BililiveRecorder/BililiveRecorder.Flv/Pipeline/Rules/UpdateTimestampJumpRule.cs`
+原本就把 `PipelineHeaderAction`/`PipelineScriptAction` 与 `PipelineDataAction` 分开处理：
+头时间戳置 0、script 使用 `NextTimestampTarget`，都不写入 `LastOriginal` 媒体时钟。fork
+的 `pkg/flv/realtime_fixer.go` 逐 tag 处理时把 0 时间戳头/script 写进了 `LastOriginal`，
+导致下一次媒体 tag 被误判为前向大跳。本次按 BLR 的分离语义回移 `e7f2997`：非媒体 tag
+固定在当前输出时间轴且不推进媒体时钟；真实前向缺失仍会上报。
+
+验证：`go build ./...`、`go vet ./...`、`go test -short -count=1 -timeout 20m ./...`
+通过；目标包 `pkg/flv`、`pkg/hls`、`internal/processors`、`internal/services/danmaku`、
+`internal/services/recorder`、`internal/modules/metrics`、`internal/services/expose` 通过；
+`go mod why github.com/pion/dtls/v3` 显示不再需要。
