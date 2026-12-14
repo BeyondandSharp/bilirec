@@ -3,6 +3,7 @@ package processors_test
 import (
 	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +52,48 @@ func TestBufferedStreamWriter_EnqueueWaitHook(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "out.bin")
 
+	var waits atomic.Int64
+	writerInfo := processors.NewBufferedStreamWriter(
+		testFile,
+		processors.WithBufferSize(64*1024),
+		processors.WithChanBufferSize(1),
+		processors.WithBytesPool(pool.NewBucketedBytesPool(16*1024)),
+		processors.WithSkipSmallFlushThreshold(0),
+		processors.WithOnEnqueueWait(func(ev processors.EnqueueWaitEvent) {
+			waits.Add(1)
+			if ev.Bytes <= 0 {
+				t.Errorf("unexpected enqueue wait event: %+v", ev)
+			}
+		}),
+	)
+	pipe := pipeline.New(writerInfo)
+
+	ctx := context.Background()
+	if err := pipe.Open(ctx); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	chunk := make([]byte, 1<<20)
+	deadline := time.Now().Add(5 * time.Second)
+	for waits.Load() == 0 && time.Now().Before(deadline) {
+		if _, err := pipe.Process(ctx, chunk); err != nil {
+			t.Fatalf("process: %v", err)
+		}
+	}
+	if waits.Load() == 0 {
+		t.Fatal("expected enqueue wait callback when writer queue backs up")
+	}
+
+	pipe.Close()
+}
+
+// A full queue of tiny chunks is shallow backpressure (a few hundred KB at
+// low bitrates), so it must not report enqueue wait and trigger the
+// "write slower than bitrate" alert at recording start.
+func TestBufferedStreamWriter_ShallowBacklogNoEnqueueWait(t *testing.T) {
+	tempDir := t.TempDir()
+	testFile := filepath.Join(tempDir, "out.bin")
+
 	var waits int
 	writerInfo := processors.NewBufferedStreamWriter(
 		testFile,
@@ -60,9 +103,6 @@ func TestBufferedStreamWriter_EnqueueWaitHook(t *testing.T) {
 		processors.WithSkipSmallFlushThreshold(0),
 		processors.WithOnEnqueueWait(func(ev processors.EnqueueWaitEvent) {
 			waits++
-			if ev.Bytes <= 0 {
-				t.Errorf("unexpected enqueue wait event: %+v", ev)
-			}
 		}),
 	)
 	pipe := pipeline.New(writerInfo)
@@ -79,12 +119,45 @@ func TestBufferedStreamWriter_EnqueueWaitHook(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for waits == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	if waits != 0 {
+		t.Fatalf("shallow backlog must not report enqueue wait, got %d", waits)
 	}
-	if waits == 0 {
-		t.Fatal("expected enqueue wait callback when writer queue backs up")
+
+	pipe.Close()
+}
+
+// A send that finds room in the queue is not backpressure, so it must not
+// report enqueue wait even though the hook is installed.
+func TestBufferedStreamWriter_NoEnqueueWaitWithoutBacklog(t *testing.T) {
+	tempDir := t.TempDir()
+	testFile := filepath.Join(tempDir, "out.bin")
+
+	var waits int
+	writerInfo := processors.NewBufferedStreamWriter(
+		testFile,
+		processors.WithBufferSize(64*1024),
+		processors.WithChanBufferSize(64),
+		processors.WithBytesPool(pool.NewBucketedBytesPool(16*1024)),
+		processors.WithSkipSmallFlushThreshold(0),
+		processors.WithOnEnqueueWait(func(ev processors.EnqueueWaitEvent) {
+			waits++
+		}),
+	)
+	pipe := pipeline.New(writerInfo)
+
+	ctx := context.Background()
+	if err := pipe.Open(ctx); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	chunk := make([]byte, 256)
+	if _, err := pipe.Process(ctx, chunk); err != nil {
+		t.Fatalf("process: %v", err)
+	}
+
+	if waits != 0 {
+		t.Fatalf("expected no enqueue wait while the queue has room, got %d", waits)
 	}
 
 	pipe.Close()

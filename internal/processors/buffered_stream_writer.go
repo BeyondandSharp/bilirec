@@ -44,6 +44,13 @@ const (
 	maxPendingBytesBeforeDrop = 100 * 1024 * 1024 // 100MB
 	// createFileFailureLogInterval limits warning frequency when file creation keeps failing.
 	createFileFailureLogInterval = 5 * time.Second
+
+	// enqueueWaitMinReportBytes is the minimum estimated backlog (chunk size ×
+	// channel capacity) before an enqueue wait is reported. Low-bitrate reads are
+	// often a few KB, so filling all channel slots only queues a few hundred KB;
+	// the first os.Create or Flush at recording start must not be reported as the
+	// disk falling behind the stream bitrate.
+	enqueueWaitMinReportBytes = 1 << 20
 )
 
 // ErrPendingOverflow is returned when deferred file creation fails and pending
@@ -239,21 +246,7 @@ func (w *BufferedStreamWriterProcessor) Process(ctx context.Context, log logger.
 	cp := w.bytesPool.GetSized(len(data))
 	copy(cp, data)
 
-	var waitStart time.Time
-	trackWait := w.onEnqueueWait != nil
-	if trackWait {
-		waitStart = time.Now()
-	}
-
-	select {
-	case w.dataCh <- cp:
-		if trackWait {
-			w.onEnqueueWait(EnqueueWaitEvent{
-				Duration: time.Since(waitStart),
-				Bytes:    len(cp),
-			})
-		}
-	case <-ctx.Done():
+	if !w.enqueue(ctx, cp) {
 		w.bytesPool.Put(cp)
 		return data, ctx.Err()
 	}
@@ -339,6 +332,34 @@ func (w *BufferedStreamWriterProcessor) Close() error {
 	w.writer = nil
 	w.file.Store(nil)
 	return closeErr
+}
+
+// enqueue hands cp to the writer goroutine. Only a send that actually had to
+// block counts as backpressure: the non-blocking probe returns immediately when
+// a slot is free, so scheduler preemption on a free queue is never reported.
+// Shallow backlogs are skipped: low-bitrate reads fill all slots with a few
+// hundred KB, and the first os.Create or Flush at recording start must not look
+// like the disk falling behind the stream bitrate.
+func (w *BufferedStreamWriterProcessor) enqueue(ctx context.Context, cp []byte) bool {
+	select {
+	case w.dataCh <- cp:
+		return true
+	default:
+	}
+
+	waitStart := time.Now()
+	select {
+	case w.dataCh <- cp:
+		if w.onEnqueueWait != nil && len(cp)*cap(w.dataCh) >= enqueueWaitMinReportBytes {
+			w.onEnqueueWait(EnqueueWaitEvent{
+				Duration: time.Since(waitStart),
+				Bytes:    len(cp),
+			})
+		}
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // writePeriodically is the single writer goroutine. It owns all access to w.writer

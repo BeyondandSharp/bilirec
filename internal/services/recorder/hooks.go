@@ -66,12 +66,12 @@ func (r *Service) pipelineHooks(roomID int, info *Info) rs.PipelineHooks {
 			sess.AddBytesWritten(n)
 		},
 		OnFlush: func(ev processors.FlushEvent) {
-			if ev.Duration > slowFlushMetricThreshold {
+			if ev.Kind != "close" && ev.Duration > slowFlushMetricThreshold {
 				sess.RecordSlowFlush()
 			}
 		},
 		OnSync: func(ev processors.SyncEvent) {
-			if ev.Duration > slowSyncMetricThreshold {
+			if ev.Kind != "close" && ev.Duration > slowSyncMetricThreshold {
 				sess.RecordSlowSync()
 			}
 		},
