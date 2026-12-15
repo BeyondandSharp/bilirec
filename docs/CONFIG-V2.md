@@ -44,7 +44,7 @@ deployment-only root README. Implementation contract; do not change names/shapes
 
 ## 2. Managed env keys
 
-All application-level keys (~128): every `os.Getenv` key except bootstrap/test keys, plus the 19
+All application-level keys (~131): every `os.Getenv` key except bootstrap/test keys, plus the 19
 FEATURES-V2 keys. FEATURES-V2 keys stay in `/settings`; all others in `/config`.
 
 Feature keys: `SEGMENT_MODE`, `SEGMENT_MINUTES`, `SEGMENT_SIZE_MB`, `SEGMENT_BY_TITLE`,
@@ -58,10 +58,14 @@ upstream `v0.4.0` 合并新增一个受管非敏感键（schema 已随 `internal
 
 | 键 | 类型 | 默认 | 生效 | schema group | 说明 |
 |---|---|---|---|---|---|
-| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | number（字节） | `4194304` | 重启 | `recording` | 每个预览 `/preview/.../media` 连接的出站队列上限；≤0 回退默认 |
+| `PREVIEW_HISTORY_CHUNK_BYTES` | size（字节） | `67108864` | 重启 | `recording` | 单个预览历史 spool 分块文件的字节上限（默认 64 MiB）；≤0 回退默认 |
+| `PREVIEW_HISTORY_DIR` | string | `os.TempDir()/bilirec-preview`（schema 默认空串） | 重启 | `recording` | 预览历史 spool 根目录；每个录制分段在此创建独立子目录，启动时清理残留、分段结束时删除 |
+| `PREVIEW_HISTORY_MAX_BYTES` | size（字节） | `2147483648` | 重启 | `recording` | 单个录制分段预览历史 spool 保留的最大字节数（默认 2 GiB），超出删除最旧分块；≤0 回退默认 |
+| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | number（字节） | `4194304` | 重启 | `recording` | 每个预览 `/preview/.../media` 读取连接落后于历史 spool 写入位置的最大字节数（读端最大落后量）；≤0 回退默认 |
 
-- 该键可写在 `config.json` 或环境变量（优先级不变），修改后进入 `/config`
-  `restart_required`，重启生效。
+- 上述预览键可写在 `config.json` 或环境变量（优先级不变），修改后进入 `/config`
+  `restart_required`，重启生效。`PREVIEW_HISTORY_DIR` 留空视为默认目录；三个
+  `PREVIEW_HISTORY_*` 键用于服务端历史回看（见 `OPERATIONS-V2.md` §4d、`INTERFACES.md` §8.1）。
 - `SILENT_ACCESS_LOG` **不是本 fork 的受管键**：上游 `v0.4.0` 对该开关的 Skip 时机修复不恢复，
   fork 已在 `63eaf4c` 移除该键，访问日志改由分来源日志承担（D018/D022）。
 - `record_subtitle` **不是**全局受管键：它是开录参数/房间配置（见 `FEATURES-V2.md` §3.5、

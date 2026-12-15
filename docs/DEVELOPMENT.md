@@ -28,8 +28,9 @@
 
 合并 upstream `v0.4.0`（见 D022）后新增的 Go 结构：
 
-- `internal/services/preview` + `internal/controllers/preview`：录制中预览（pipeline fanout 的
-  `/preview/rooms/{id}/media` 字节流与 `/events` SSE）；
+- `internal/services/preview` + `internal/controllers/preview`：录制中预览与历史回看（pipeline
+  fanout 写入临时历史 spool + 关键帧索引；`/preview/rooms/{id}/info` 时间轴、
+  `/media?from=` 关键帧起播与三格式归零、`/events?from=` 侧车回放与交界去重）；
 - `internal/services/subtitle`：AI 字幕 SEI 扫描与同名 `.vtt` sidecar（`record_subtitle`）；
 - `pkg/sei`：H.264/H.265 SEI（AVCC/Annex-B、RBSP）解析；
 - `pkg/ds/chunk_queue.go`：按字节计量的有界 FIFO（预览出站队列、字幕扫描队列）；
@@ -102,8 +103,9 @@ internalStart
   `internal/services/settings/schemagen/gen.py` 从 `internal/modules/config/config.go` 的
   `os.Getenv` 生成（新增 env 键后需重新生成并跑 schema 测试）。
 - API：`/settings`（特性）、`/config` + `/config/secrets`（统一配置中心）、`/room/{id}/config`（含
-  `record_subtitle`）、`/convert/providers`（转码能力探测）、`/preview/rooms/{id}/media|events`
-  （管理员预览）、`/files/subtitle/{path}`（VTT sidecar）。
+  `record_subtitle`）、`/convert/providers`（转码能力探测）、`/preview/rooms/{id}/info|media|events`
+  （管理员预览与历史回看；`/info` 暴露 `startSec`/`edgeSec`/`originSec`/`segmentStart`，
+  `/media?from=`、`/events?from=` 使用段内时间 `T`）、`/files/subtitle/{path}`（VTT sidecar）。
 - 前端：`web/` 是上游 bilirec-web 的 vendored 副本（当前 pin `6ad96b0`），已加入下载器选择/录制
   流水线徽章、FEATURES-V2 设置页、统一设置 UI（系统配置/敏感配置）、三语言与标题、转码能力隐藏、
   仓库链接；合并进来的上游能力见 `UPSTREAM.md`。
@@ -132,7 +134,7 @@ scripts/gen_hls_fixtures.sh --check
 `/config/secrets`/来源优先级/默认文件名/转码能力 → 预览鉴权（未登录 401 / viewer 403 /
 admin 无录制 409）→ `GET /files/subtitle/{不存在路径}` 404 → `/files/browse` 的
 `start`/`end` 过滤（含目录不受影响、非法格式与 `start>end` 400）→ `/config` schema 含
-`PREVIEW_MEDIA_MAX_QUEUED_BYTES` → 可选真实直播录制。
+`PREVIEW_MEDIA_MAX_QUEUED_BYTES`、`PREVIEW_HISTORY_*` → 可选真实直播录制。
 
 | 变量 | 说明 |
 |---|---|

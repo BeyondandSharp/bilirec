@@ -1,34 +1,41 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 var ReadOnly *GlobalReadOnly = nil
 
 const (
-	defaultCloudConvertCheckIntervalSecs                 = 180
-	defaultCloudConvertMaxConcurrentDownloads            = 1
-	defaultFFmpegCheckIntervalSecs                       = 60
-	defaultFFmpegMaxConcurrentTasks                      = 1
-	defaultFFmpegAllowDuringRecordingMaxActiveRecordings = 1
-	defaultLiveStreamWriterSyncPeriodSecs                = 0 // Disable periodic sync to reduce SD card wear; data syncs only on Close()
-	defaultLiveStreamWriterColdCacheReleaseSecs          = 60
-	defaultLiveStreamWriterFlushPeriodSecs               = 15
-	defaultLiveStreamWriterChanBufferSize                = 64
-	defaultLiveStreamWriterBytesPoolSize                 = 512 * 1024 // 512KB per buffer
-	defaultReadStreamBytesPoolSize                       = 512 * 1024
-	defaultReadStreamBytesPoolSizeHigh                   = 1024 * 1024
-	defaultReadStreamChanBufferSizeHigh                  = 48
-	defaultLiveStreamWriterBytesPoolSizeHigh             = 1024 * 1024
-	defaultSkipSmallFlushThreshold                       = 1 * 1024 * 1024
-	minSkipSmallFlushThreshold                           = 1024
-	defaultDanmakuWriterBufferSize                       = 256 * 1024 // 256KB: absorb busy-room bursts without mid-interval flush
-	defaultDanmakuWriterMinPeriodicFlushBytes            = 16 * 1024  // skip tiny periodic flushes that contend with video I/O
-	defaultDanmakuWriterFlushPeriodSecs                  = 15
-	defaultDanmakuWriterSyncPeriodSecs                   = 0 // Disable periodic sync to reduce SD card wear; data syncs only on Close()
-	defaultDanmakuChanBufferSize                         = 256
-	defaultDanmakuBytesPoolSize                          = 4 * 1024 // 4KB per danmaku fragment buffer
-	defaultDanmakuOverflowPolicy                         = "drop"
-	defaultPreviewMediaMaxQueuedBytes                    = 4 * 1024 * 1024 // per preview HTTP viewer outbound queue
+	defaultCloudConvertCheckIntervalSecs                       = 180
+	defaultCloudConvertMaxConcurrentDownloads                  = 1
+	defaultFFmpegCheckIntervalSecs                             = 60
+	defaultFFmpegMaxConcurrentTasks                            = 1
+	defaultFFmpegAllowDuringRecordingMaxActiveRecordings       = 1
+	defaultLiveStreamWriterSyncPeriodSecs                      = 0 // Disable periodic sync to reduce SD card wear; data syncs only on Close()
+	defaultLiveStreamWriterColdCacheReleaseSecs                = 60
+	defaultLiveStreamWriterFlushPeriodSecs                     = 15
+	defaultLiveStreamWriterChanBufferSize                      = 64
+	defaultLiveStreamWriterBytesPoolSize                       = 512 * 1024 // 512KB per buffer
+	defaultReadStreamBytesPoolSize                             = 512 * 1024
+	defaultReadStreamBytesPoolSizeHigh                         = 1024 * 1024
+	defaultReadStreamChanBufferSizeHigh                        = 48
+	defaultLiveStreamWriterBytesPoolSizeHigh                   = 1024 * 1024
+	defaultSkipSmallFlushThreshold                             = 1 * 1024 * 1024
+	minSkipSmallFlushThreshold                                 = 1024
+	defaultDanmakuWriterBufferSize                             = 256 * 1024 // 256KB: absorb busy-room bursts without mid-interval flush
+	defaultDanmakuWriterMinPeriodicFlushBytes                  = 16 * 1024  // skip tiny periodic flushes that contend with video I/O
+	defaultDanmakuWriterFlushPeriodSecs                        = 15
+	defaultDanmakuWriterSyncPeriodSecs                         = 0 // Disable periodic sync to reduce SD card wear; data syncs only on Close()
+	defaultDanmakuChanBufferSize                               = 256
+	defaultDanmakuBytesPoolSize                                = 4 * 1024 // 4KB per danmaku fragment buffer
+	defaultDanmakuOverflowPolicy                               = "drop"
+	defaultPreviewMediaMaxQueuedBytes                          = 4 * 1024 * 1024 // per preview /media reader max lag behind spool write head
+	defaultPreviewHistoryChunkBytes                            = 64 << 20        // 64MiB per preview history spool chunk
+	defaultPreviewHistoryMaxBytes                        int64 = 2 << 30         // 2GiB per-segment preview history cap
 )
 
 // for global readonly access
@@ -270,12 +277,57 @@ func (g *GlobalReadOnly) PreviewMediaMaxQueuedBytes() int {
 	return g.config.PreviewMediaMaxQueuedBytes
 }
 
-// PreviewMediaMaxQueuedBytesFrom resolves the per-preview-connection outbound byte cap.
+// PreviewMediaMaxQueuedBytesFrom resolves the per-preview-connection max lag in
+// bytes behind the history spool write head.
 func PreviewMediaMaxQueuedBytesFrom(cfg *Config) int {
 	if cfg == nil || cfg.PreviewMediaMaxQueuedBytes <= 0 {
 		return defaultPreviewMediaMaxQueuedBytes
 	}
 	return cfg.PreviewMediaMaxQueuedBytes
+}
+
+// DefaultPreviewHistoryDir returns the default parent directory for per-segment
+// preview history spools.
+func DefaultPreviewHistoryDir() string {
+	return filepath.Join(os.TempDir(), "bilirec-preview")
+}
+
+func (g *GlobalReadOnly) PreviewHistoryDir() string {
+	return PreviewHistoryDirFrom(g.config)
+}
+
+// PreviewHistoryDirFrom resolves the preview history spool root directory.
+func PreviewHistoryDirFrom(cfg *Config) string {
+	if cfg == nil || strings.TrimSpace(cfg.PreviewHistoryDir) == "" {
+		return DefaultPreviewHistoryDir()
+	}
+	return strings.TrimSpace(cfg.PreviewHistoryDir)
+}
+
+func (g *GlobalReadOnly) PreviewHistoryChunkBytes() int {
+	return PreviewHistoryChunkBytesFrom(g.config)
+}
+
+// PreviewHistoryChunkBytesFrom resolves the per-chunk byte cap of a preview
+// history spool; non-positive values fall back to the default (64MiB).
+func PreviewHistoryChunkBytesFrom(cfg *Config) int {
+	if cfg == nil || cfg.PreviewHistoryChunkBytes <= 0 {
+		return defaultPreviewHistoryChunkBytes
+	}
+	return cfg.PreviewHistoryChunkBytes
+}
+
+func (g *GlobalReadOnly) PreviewHistoryMaxBytes() int64 {
+	return PreviewHistoryMaxBytesFrom(g.config)
+}
+
+// PreviewHistoryMaxBytesFrom resolves the per-segment preview history byte cap;
+// non-positive values fall back to the default (2GiB).
+func PreviewHistoryMaxBytesFrom(cfg *Config) int64 {
+	if cfg == nil || cfg.PreviewHistoryMaxBytes <= 0 {
+		return defaultPreviewHistoryMaxBytes
+	}
+	return cfg.PreviewHistoryMaxBytes
 }
 
 func (g *GlobalReadOnly) Validate() error {
@@ -375,6 +427,12 @@ func (g *GlobalReadOnly) Validate() error {
 	}
 	if g.config.PreviewMediaMaxQueuedBytes <= 0 {
 		log.Warnf("PREVIEW_MEDIA_MAX_QUEUED_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewMediaMaxQueuedBytes, defaultPreviewMediaMaxQueuedBytes)
+	}
+	if g.config.PreviewHistoryChunkBytes <= 0 {
+		log.Warnf("PREVIEW_HISTORY_CHUNK_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewHistoryChunkBytes, defaultPreviewHistoryChunkBytes)
+	}
+	if g.config.PreviewHistoryMaxBytes <= 0 {
+		log.Warnf("PREVIEW_HISTORY_MAX_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewHistoryMaxBytes, defaultPreviewHistoryMaxBytes)
 	}
 	// Reject protocol-mismatch configs between FRP backend mode and Fiber listener mode.
 	if g.config.ServerCrt != "" && g.config.ServerKey != "" && g.config.FRPEnabled && !g.config.FRPHttps {

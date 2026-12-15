@@ -99,6 +99,7 @@ SIZE_BYTES = {
     "LOCAL_LOGS_BATCH_BYTES", "LOCAL_LOGS_BUFFER_SIZE",
     "READ_STREAM_BYTES_POOL_SIZE", "READ_STREAM_BYTES_POOL_SIZE_HIGH",
     "SKIP_SMALL_FLUSH_THRESHOLD", "STREAM_WRITER_BUFFER_SIZE", "UPLOAD_BUFFER_SIZE",
+    "PREVIEW_HISTORY_CHUNK_BYTES", "PREVIEW_HISTORY_MAX_BYTES",
 }
 SIZE_MIB = {"LOCAL_LOGS_MAX_SIZE_MB", "FLV_REPAIR_MAX_BUFFER_MB", "SEGMENT_SIZE_MB", "MIN_FILE_SIZE_MB"}
 
@@ -164,6 +165,7 @@ groups = [
 def group_of(k):
     p = k
     if p in features: return 'features'
+    if p.startswith('PREVIEW_'): return 'recording'
     if p.startswith('FRP_'): return 'frp'
     if p.startswith('METRICS_'): return 'metrics'
     if p.startswith('LOCAL_LOGS_') or p.startswith('VICTORIALOGS_'): return 'logging'

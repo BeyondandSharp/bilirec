@@ -5,11 +5,14 @@ package preview_test
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +57,8 @@ func TestPreviewMediaAudioOnlyFLV(t *testing.T) {
 	))
 	recording.HandleRecordingStartErr(t, startErr)
 	recording.WaitForOutputPathAfterStart(t, sess.Recorder, roomID)
+
+	verifyPreviewSeekEndToEnd(t, baseURL, roomID, "flv", "video/x-flv", true)
 
 	deadline := time.Now().Add(readWindow)
 	var soak flvSoak
@@ -133,6 +138,8 @@ func runPreviewMediaDuringRecord(t *testing.T, profile bilibili.StreamProfile, f
 
 	recordDuration := recording.IntegrationRecordDuration()
 	t.Logf("preview media soak: room=%d format=%s duration=%s video=%s", roomID, format, recordDuration, outputPath)
+
+	verifyPreviewSeekEndToEnd(t, baseURL, roomID, format, wantMIME, false)
 
 	stats := soakPreviewMedia(t, sess, baseURL, roomID, format, wantMIME, recordDuration)
 	t.Logf("preview media soak stats: bytes=%d reconnects=%d %s", stats.bytes, stats.reconnects, stats.detail())
@@ -299,11 +306,20 @@ func soakPreviewMedia(t *testing.T, sess *recording.Session, baseURL string, roo
 
 func getPreviewMedia(t *testing.T, parent context.Context, baseURL string, roomID int, timeout time.Duration) *http.Response {
 	t.Helper()
+	return getPreviewMediaFrom(t, parent, baseURL, roomID, nil, timeout)
+}
+
+func getPreviewMediaFrom(t *testing.T, parent context.Context, baseURL string, roomID int, from *float64, timeout time.Duration) *http.Response {
+	t.Helper()
 	if timeout <= 0 {
 		timeout = time.Second
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/preview/rooms/%d/media", baseURL, roomID), nil)
+	u := fmt.Sprintf("%s/preview/rooms/%d/media", baseURL, roomID)
+	if from != nil {
+		u += "?from=" + strconv.FormatFloat(*from, 'f', -1, 64)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		cancel()
 		t.Fatalf("new request: %v", err)
@@ -315,6 +331,156 @@ func getPreviewMedia(t *testing.T, parent context.Context, baseURL string, roomI
 	}
 	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
 	return resp
+}
+
+type previewInfoBody struct {
+	Format           string   `json:"format"`
+	AudioOnly        bool     `json:"audioOnly"`
+	StartSec         float64  `json:"startSec"`
+	EdgeSec          float64  `json:"edgeSec"`
+	OriginSec        float64  `json:"originSec"`
+	SegmentStart     string   `json:"segmentStart"`
+	ResolvedStartSec *float64 `json:"resolvedStartSec"`
+}
+
+func fetchPreviewInfo(baseURL string, roomID int, from *float64) (*previewInfoBody, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	u := fmt.Sprintf("%s/preview/rooms/%d/info", baseURL, roomID)
+	if from != nil {
+		u += "?from=" + strconv.FormatFloat(*from, 'f', -1, 64)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, resp.StatusCode, nil
+	}
+	var info previewInfoBody
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return &info, resp.StatusCode, nil
+}
+
+func waitPreviewInfo(t *testing.T, baseURL string, roomID int, from *float64) *previewInfoBody {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	lastStatus := 0
+	var lastErr error
+	for {
+		info, status, err := fetchPreviewInfo(baseURL, roomID, from)
+		if err == nil && status == http.StatusOK && info != nil {
+			return info
+		}
+		lastStatus, lastErr = status, err
+		if time.Now().After(deadline) {
+			t.Fatalf("GET /preview/rooms/%d/info status=%d err=%v", roomID, lastStatus, lastErr)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// verifyPreviewSeekEndToEnd checks the /info contract and a /media?from=<T>
+// reattach resolved from /info?from= while a recording is in progress.
+func verifyPreviewSeekEndToEnd(t *testing.T, baseURL string, roomID int, format, wantMIME string, wantAudioOnly bool) {
+	t.Helper()
+	info := waitPreviewInfo(t, baseURL, roomID, nil)
+	if info.Format != format {
+		t.Fatalf("GET /info format=%q want %q", info.Format, format)
+	}
+	if info.AudioOnly != wantAudioOnly {
+		t.Fatalf("GET /info audioOnly=%v want %v", info.AudioOnly, wantAudioOnly)
+	}
+	if info.SegmentStart == "" {
+		t.Fatal("GET /info missing segmentStart")
+	}
+	if _, err := time.Parse(time.RFC3339, info.SegmentStart); err != nil {
+		t.Fatalf("GET /info segmentStart=%q is not RFC3339: %v", info.SegmentStart, err)
+	}
+	if info.OriginSec < 0 {
+		t.Fatalf("GET /info originSec=%v < 0", info.OriginSec)
+	}
+	if info.StartSec > info.EdgeSec+1e-6 {
+		t.Fatalf("GET /info startSec=%v > edgeSec=%v", info.StartSec, info.EdgeSec)
+	}
+
+	from := info.StartSec
+	if info.EdgeSec > info.StartSec+1e-6 {
+		from = (info.StartSec + info.EdgeSec) / 2
+	}
+	resolvedInfo := waitPreviewInfo(t, baseURL, roomID, &from)
+	if resolvedInfo.ResolvedStartSec == nil {
+		t.Fatalf("GET /info?from=%v missing resolvedStartSec", from)
+	}
+	resolved := *resolvedInfo.ResolvedStartSec
+	if resolved < info.StartSec-1e-6 {
+		t.Fatalf("resolvedStartSec=%v before startSec=%v", resolved, info.StartSec)
+	}
+
+	resp := getPreviewMediaFrom(t, context.Background(), baseURL, roomID, &resolved, 10*time.Second)
+	if resp == nil {
+		t.Fatalf("GET /media?from=%v did not connect", resolved)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		t.Fatalf("GET /media?from=%v status=%d body=%s", resolved, resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, wantMIME) {
+		t.Fatalf("GET /media?from content-type=%q want %q", ct, wantMIME)
+	}
+	if got := resp.Header.Get("X-Preview-Format"); got != format {
+		t.Fatalf("GET /media?from X-Preview-Format=%q want %q", got, format)
+	}
+	startHeader, err := strconv.ParseFloat(resp.Header.Get("X-Preview-Start"), 64)
+	if err != nil || math.Abs(startHeader-resolved) > 1e-6 {
+		t.Fatalf("GET /media?from X-Preview-Start=%q want %v", resp.Header.Get("X-Preview-Start"), resolved)
+	}
+	if edgeHeader, err := strconv.ParseFloat(resp.Header.Get("X-Preview-Edge"), 64); err != nil || edgeHeader < resolved-1e-6 {
+		t.Fatalf("GET /media?from X-Preview-Edge=%q resolved=%v", resp.Header.Get("X-Preview-Edge"), resolved)
+	}
+
+	var stats mediaSoakStats
+	stats.flv.resetBuf()
+	stats.ts.resetBuf()
+	stats.fmp4.resetBuf()
+	buf := make([]byte, 32*1024)
+	deadline := time.Now().Add(15 * time.Second)
+	var lastValidateErr error
+	for time.Now().Before(deadline) {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			stats.bytes += n
+			switch format {
+			case "flv":
+				stats.flv.feed(buf[:n])
+			case "ts":
+				stats.ts.feed(buf[:n])
+			case "fmp4":
+				stats.fmp4.feed(buf[:n])
+			}
+		}
+		if wantAudioOnly {
+			lastValidateErr = stats.flv.okAudioOnly()
+		} else {
+			lastValidateErr = stats.ok(format)
+		}
+		if lastValidateErr == nil {
+			return
+		}
+		if err != nil {
+			t.Fatalf("GET /media?from=%v read failed after %d bytes: %v (validate: %v)", resolved, stats.bytes, err, lastValidateErr)
+		}
+	}
+	t.Fatalf("GET /media?from=%v stream invalid after %d bytes: %v", resolved, stats.bytes, lastValidateErr)
 }
 
 type cancelOnClose struct {

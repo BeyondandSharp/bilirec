@@ -177,8 +177,14 @@ type Config struct {
 	danmakuChanBufferSize              int
 	danmakuBytesPoolSize               int
 
-	// PreviewMediaMaxQueuedBytes: max bytes buffered per preview /media HTTP viewer before kick.
+	// PreviewMediaMaxQueuedBytes: max bytes a preview /media reader may fall behind
+	// the spool write head before the server disconnects that connection.
 	PreviewMediaMaxQueuedBytes int
+
+	// Preview history spool (docs/OPERATIONS-V2.md §4d, docs/CONFIG-V2.md).
+	PreviewHistoryDir        string
+	PreviewHistoryChunkBytes int
+	PreviewHistoryMaxBytes   int64
 }
 
 var log = logger.Named("config")
@@ -341,7 +347,10 @@ func provider(lc fx.Lifecycle) (*Config, error) {
 		danmakuWriterSyncPeriod:            utils.MustAtoi(utils.EmptyOrElse(os.Getenv("DANMAKU_WRITER_SYNC_PERIOD_SECS"), "0")),                         // 0 = disabled; sync only on Close() to minimize SD card wear
 		danmakuChanBufferSize:              utils.MustAtoi(utils.EmptyOrElse(os.Getenv("DANMAKU_CHAN_BUFFER_SIZE"), "256")),                              // message slots per room; overflow policy decides drop vs block
 		danmakuBytesPoolSize:               int(parseSizeBytes(utils.EmptyOrElse(os.Getenv("DANMAKU_BYTES_POOL_SIZE"), "4096"), 4096)),                   // 4KB per fragment buffer
-		PreviewMediaMaxQueuedBytes:         utils.MustAtoi(utils.EmptyOrElse(os.Getenv("PREVIEW_MEDIA_MAX_QUEUED_BYTES"), "4194304")),                    // 4MB per preview viewer outbound queue
+		PreviewMediaMaxQueuedBytes:         utils.MustAtoi(utils.EmptyOrElse(os.Getenv("PREVIEW_MEDIA_MAX_QUEUED_BYTES"), "4194304")),                    // 4MB max preview /media reader lag behind spool write head
+		PreviewHistoryDir:                  strings.TrimSpace(os.Getenv("PREVIEW_HISTORY_DIR")),                                                          // empty = os.TempDir()/bilirec-preview
+		PreviewHistoryChunkBytes:           int(parseSizeBytes(utils.EmptyOrElse(os.Getenv("PREVIEW_HISTORY_CHUNK_BYTES"), "67108864"), 67108864)),       // 64MB per history spool chunk
+		PreviewHistoryMaxBytes:             parseSizeBytes(utils.EmptyOrElse(os.Getenv("PREVIEW_HISTORY_MAX_BYTES"), "2147483648"), 2147483648),          // 2GB per-segment history cap
 	}
 
 	// Warn once when an external downloader/repair env value was invalid and

@@ -282,23 +282,76 @@ internalStart
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/preview/rooms/{roomID}/media` | 录制中实时媒体流（单路 HTTP 字节流，非 Range 请求） |
-| GET | `/preview/rooms/{roomID}/events` | SSE 弹幕/互动事件流 |
+| GET | `/preview/rooms/{roomID}/info` | 当前录制分段的时间轴信息（JSON） |
+| GET | `/preview/rooms/{roomID}/media?from=<T>` | 从指定段内时间 `T` 解析到的关键帧开始的媒体流（省略 `from` = 直播边缘） |
+| GET | `/preview/rooms/{roomID}/events?from=<T>` | SSE 弹幕/互动事件流（带 `from` 回放 `ts >= from` 的侧车行再转实时） |
 
-- `/media` 直接转发当前录制分段字节：`Content-Type` 按分段扩展名
+所有时间均为**段内时间 `T`（秒，浮点，毫秒精度）**：`T = originSec + mediaTs`，`mediaTs` 为该
+媒体单元相对本段首个媒体单元的时间（FLV tag 时间戳、TS PTS、fMP4 tfdt），`originSec` 在分段
+首次观察到媒体单元时固定一次（不再按订阅时刻重算）。切段后时间轴按新分段从 0 重新开始。
+
+**`GET /info`**
+
+```json
+{
+  "format": "flv",
+  "audioOnly": false,
+  "startSec": 0,
+  "edgeSec": 3612.4,
+  "originSec": 1.2,
+  "segmentStart": "2026-12-16T02:00:00Z",
+  "resolvedStartSec": 118.2
+}
+```
+
+- `format`：`flv` / `ts` / `fmp4`；未知格式按不可预览处理（409）。
+- `startSec`：最早可回看位置（最旧保留关键帧的 `T`；尚无关键帧时取 `originSec`）。
+- `edgeSec`：直播边缘（已观察到的最新媒体单元 `T`）。
+- `originSec`：媒体时间 0 对应的 `T`。
+- `segmentStart`：分段开始时刻（RFC3339）。
+- `resolvedStartSec`：**仅当带 `?from=<T>` 且已有关键帧时返回**，为该 `from` 解析到的关键帧 `T`。
+- `from` 非法（非数字 / NaN / Inf）400；负值按最早处理；无录制或未知格式 409。
+
+**`GET /media?from=<T>`**
+
+- `from` 省略 = 直播边缘（保持 late-join 行为：最新的关键帧）。解析规则：**`T` 之前最近的
+  关键帧**（早于 `startSec` 取最早；晚于 `edgeSec` 取最新）；同一 `from` 的解析结果稳定。
+- 分段刚开播尚未索引到关键帧时，服务端等待首个关键帧（最多约 10 秒），超时 409。
+- 响应头：`X-Preview-Start`（实际起点 `T`）、`X-Preview-Edge`（响应时直播边缘 `T`）、
+  `X-Preview-Format`（`flv`/`ts`/`fmp4`）。`Content-Type` 按分段扩展名
   （`.flv`→`video/x-flv`、`.ts`→`video/mp2t`、`.fmp4`→`video/mp4`，其他
-  `application/octet-stream`）；连接建立时先补发当前分段的文件头 + 首个音/视频关键帧
-  （fMP4 补 `ftyp` init），随后转发增量数据。
-- `/events` 为 SSE：`data:` 为 jsonl 互动行（时间戳按预览连接起点 rebase），连接建立时先
-  补发最近约 **60 秒** 的 jsonl 互动；心跳 25 秒；客户端断开即退订。
-- 两个响应都设置 `Cache-Control: no-store`、`Pragma: no-cache`、`Expires: 0` 和
-  `X-Accel-Buffering: no`；反代必须关闭缓冲/压缩，否则实时性失效。
-- 错误：未登录 401；viewer 403；房间当前没有录制 409；非法房间 ID 400。
-- 限制：不支持 Range/DVR，不做持久缓冲，不能回看更早内容；`/media` 每个连接有独立
-  出站字节上限 `PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`），超限即断开该连接并
-  记 warn（不影响录制），客户端重连即可。
-- 实现：`internal/controllers/preview` + `internal/services/preview`，由录像 pipeline 的
-  `preview-fanout` processor 扇出；不再是 HLS 跟随/文件 tail。
+  `application/octet-stream`）。
+- 输出流从解析到的关键帧开始，并补发格式前缀：FLV 文件头 + 最近的音/视频 sequence header
+  （时间戳置 0）；TS 最近的 PAT/PMT；fMP4 开头 init（`ftyp` + `moov`）。输出流首个媒体单元
+  时间戳归零（FLV tag 时间戳与 TS PES PTS/DTS 由服务端改写；fMP4 字节不改，客户端沿用
+  `timestampOffset` 归零）。
+- flv.js / mpegts.js 读不到响应头，客户端需先调用 `/info?from=T` 取得 `resolvedStartSec`，
+  再用它请求 `/media?from=` 与 `/events?from=`。
+- 服务端为每个录制分段维护临时历史 spool（见 `OPERATIONS-V2.md` §4d）：`/media` 从关键帧
+  对应的 spool 偏移读起并持续跟随写入尾部，直到分段结束（`io.EOF`）；读端落后写头超过
+  `PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`）或历史已按上限裁剪时断开该连接并记
+  warn（不影响录制）。
+- 错误：`from` 非法 400；无录制/不可预览（含未知格式、无关键帧超限）409；其他错误 500。
+
+**`GET /events?from=<T>`**
+
+- 为 SSE：`data:` 为 jsonl 互动行，心跳 25 秒；客户端断开即退订。
+- 带 `from`：连接建立后先**流式**回放侧车 JSONL 中 `ts >= from` 的行，然后转实时；**不
+  rebase**（`ts` 即段内时间 `T`）；回放与实时交界由服务端按最近 512 条回放行的指纹去重
+  （实时行命中则丢弃）。侧车写缓冲（256 KB / 15 s）滞后，交界处允许极小窗口漏发。
+- 不带 `from`：保持旧行为——连接建立时补发最近约 **60 秒**的 jsonl 互动，时间戳按连接起点
+  rebase（旧前端兼容）。
+- `{"type":"segment"}` 分段事件不变，且不参与去重。
+
+**公共约定**
+
+- 权限：仅 **admin**。未登录 401、viewer 403、房间当前没有可预览的录制 409、非法房间 ID 400。
+- 三个响应都设置禁缓存头（`Cache-Control: no-store, no-cache, must-revalidate`、
+  `Pragma: no-cache`、`Expires: 0`、`X-Accel-Buffering: no`；SSE 中间件会把
+  `Cache-Control` 覆盖为 `no-cache`）；反代必须关闭缓冲/压缩，否则实时性失效。
+- 历史 spool 由录像 pipeline 的 `preview-fanout` processor 异步写入（有界队列，溢出时降级为
+  仅录制并断开预览连接）；不再是 HLS 跟随/文件 tail。实现：`internal/controllers/preview` +
+  `internal/services/preview`（`spool.go`、关键帧索引与三格式 `rebasing.go`）。
 
 ### 8.2 AI 字幕 sidecar
 
@@ -346,9 +399,12 @@ internalStart
 
 | 键 | 默认 | 生效 | 说明 |
 |---|---|---|---|
-| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | `4194304` | 重启 | 每个 `/preview/.../media` 连接的出站队列上限（字节）；≤0 时回退默认值 |
+| `PREVIEW_HISTORY_CHUNK_BYTES` | `67108864` | 重启 | 单个预览历史 spool 分块文件的字节上限（默认 64 MiB）；≤0 时回退默认值 |
+| `PREVIEW_HISTORY_DIR` | `os.TempDir()/bilirec-preview` | 重启 | 预览历史 spool 根目录；每个分段在此创建独立子目录，启动时清理残留、分段结束时删除 |
+| `PREVIEW_HISTORY_MAX_BYTES` | `2147483648` | 重启 | 单个分段预览历史 spool 保留的最大字节数（默认 2 GiB），超出删除最旧分块；≤0 时回退默认值 |
+| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | `4194304` | 重启 | 每个 `/preview/.../media` 读取连接落后于历史 spool 写入位置的最大字节数（读端最大落后量，默认 4 MiB）；≤0 时回退默认值 |
 
-- 该键在 `config.json`/环境变量中设置，`restart_required` 生效，并登记到 `/config` schema
+- 这些键在 `config.json`/环境变量中设置，`restart_required` 生效，并登记到 `/config` schema
   （`internal/services/settings/schemagen` 生成）。
 - 上游 `v0.4.0` 的 `SILENT_ACCESS_LOG`（fiber logger `Skip` 只在响应后跳过 <400 的访问日志）
   **未恢复**：fork 在 `63eaf4c` 移除了该键，访问日志由分来源日志承担（D018/D022）。

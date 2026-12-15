@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"path/filepath"
-	"strings"
 )
 
 // How far back from the latest jsonl timestamp to replay on preview join.
@@ -28,8 +26,7 @@ func (s *Service) Catchup(roomID int) ([][]byte, error) {
 	videoPath := r.path
 	s.mu.Unlock()
 
-	sidecar := strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + ".jsonl"
-	lines, err := readJSONLLines(sidecar)
+	lines, err := readJSONLLines(sidecarPath(videoPath))
 	if err != nil {
 		return lines, err
 	}
