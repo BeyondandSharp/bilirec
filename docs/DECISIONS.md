@@ -514,3 +514,79 @@ false` 保持旧行为。
   webhook 的 `AccountAuthFailed` 不误报、登出不影响进行中的录制。
 - 前端账号菜单的「退出登录」入口（计划 C.2.6，可选）未做，目前只有后端路由。
 - `docs/PLAN-UPSTREAM-V0.5.0.md` 仍是未跟踪文件，未随本批次提交。
+
+## D028 (2026-12-16, Lead) — 录制预览支持当前分段任意位置拖拽
+
+按 `docs/PLAN-PREVIEW-SEEK.md` 执行。范围由使用者确认：回溯范围为**当前分段从头到直播
+边缘**（切段后进度条按新分段重新开始），格式 **FLV + TS + fMP4**，**弹幕/礼物/SC 事件与
+视频一起回放**。Lead 负责设计与审核提交，成员执行（D002）。三个提交：组件 `0480100`、
+后端接线 `45146d0`、前端 `28a6aee`。
+
+### 设计
+
+- **统一时间轴**：所有接口用段内时间 `T = originSec + mediaTs`（`mediaTs` 相对本段首个
+  媒体单元；`originSec` 在首次观察到媒体单元时测一次，不再按每次订阅重算）。弹幕 JSONL 的
+  `ts` 本来就是 `now - segmentStart`，与 `T` 同源。
+- **服务端历史**：不读录制文件（磁盘滞后于预览流 8 MB / 15 s，且开元数据时多一个定长
+  tag），由 `preview-fanout` 把 chunk 拷贝进有界队列（32 MiB），独立协程写穿到临时 spool
+  （64 MiB 分块、上限 2 GiB、超出删最旧块）并维护内存关键帧索引。无观众时也写历史。
+- **媒体**：`/media?from=T` 从 `T` 之前最近的关键帧开始，补格式前缀（FLV 文件头 + 最近的
+  sequence header、TS 最近的 PAT/PMT、fMP4 init），首个媒体单元归零（FLV/TS 服务端改写，
+  fMP4 由客户端 `timestampOffset` 归零），随后持续跟随 spool 尾部。
+- **事件**：`/events?from=T` 流式回放侧车 JSONL 中 `ts >= T` 的行后转实时，不 rebase；
+  回放与实时交界按最近 512 条回放行的指纹去重。不带 `from` 保持旧行为（旧前端兼容）。
+- **前端**：进度条改为 `startSec..edgeSec` 绝对时间；缓冲内直接跳转，缓冲外先
+  `/info?from=T` 取 `resolvedStartSec` 再重建媒体与事件连接；`/info` 约每秒轮询。
+
+### 与计划的偏差
+
+- `originSec` 计算后夹到 ≥0（首个 chunk 突发包含的媒体时间可能超过分段已流逝的墙钟）。
+- 历史写入队列溢出或写盘失败时该分段**降级为仅录制**：停止历史、断开预览连接、记
+  warning；录制管道不阻塞、不报错。
+- 分段刚开播尚无关键帧时 `/media` 最多等待约 10 秒，超时 409（不让刚开播的预览直接失败）。
+- `from=` 空值 / NaN / Inf / 非数字返回 400；负值按最早关键帧处理。
+- `/info` 的 `audioOnly` 取 tap 配置值，不反映 FLV 纯音频的 5 秒自动探测结果。
+- 未知格式仅在 `/media`、`/info` 返回 409，`/events` 仍按侧车工作。
+- `PREVIEW_MEDIA_MAX_QUEUED_BYTES` 语义由“出站队列上限”改为“读端最大落后量”，且只在
+  读端追到过写头之后才生效（否则历史订阅一建立就会被断开）。
+- TS Rebaser：起点附近 10 秒内的小幅负值（B 帧重排）钳 0；PTS 比上一次输出回退超过
+  10 秒视为不连续并重锚；正常前进不受 2^32 ticks 限制。
+- FLV 非 `audioOnly` 配置时，首个视频 tag 之前的音频关键帧暂存不发布；5 秒后仍无视频才
+  确认为纯音频流。
+
+### 审核中发现并修复的问题
+
+- 批次 1 组件经 Lead 两轮审核与独立审查成员复现，修复 11 项：历史订阅被落后判定误踢、
+  TS 负值 33 位回绕成约 26.5 小时（索引与 Rebaser 各一处）、PES 头跨包时未归零即输出且
+  跨 PID 乱序、PAT/PMT 与 sequence header 快照无界增长、Read/Close 并发文件句柄泄漏、
+  fMP4 22 字节 mvhd 越界 panic 与扩展尺寸盒失效、FLV 暂定音频关键帧已对外可见、
+  TS 长连接超过约 13.25 小时后时间戳全部钳 0、`CleanupSpoolRoot` 误删非 `seg-*` 条目。
+- 批次 2 重新生成 `schema.go` 时，生成器把 `FLV_WRITE_METADATA` 的三语文案回退成与 fork
+  语义不符的 “keep/drop” 文本；已修正 `schemagen/meta.py` 并重新生成，生成结果稳定。
+
+### 验证
+
+- `go build ./...`、`go vet ./...`、`go test -race ./internal/services/preview/...
+  ./internal/controllers/preview/...`、`go test -short -count=1 ./...` 通过。
+- 三格式夹具端到端（`testdata/flv/base/clean.flv`、`testdata/hls/ts`、`testdata/hls/fmp4`：
+  pipeline → spool → 索引 → `/info` → `/media?from=` → 归零）与控制器 HTTP 测试通过。
+- 前端 `tsc --noEmit` 与 `eslint`（改动文件）通过；`web/` 没有测试框架。
+- `-tags integration` 的真实直播集成测试只验证了编译，未实跑。
+
+### 已知局限与部署注意
+
+- **录制期间多占一份分段大小的临时空间**（默认上限 2 GiB），默认目录
+  `os.TempDir()/bilirec-preview`；若系统 `/tmp` 是 tmpfs（内存盘），应把
+  `PREVIEW_HISTORY_DIR` 指到磁盘目录。
+- TS 的 PAT/PMT 按单包解析、不校验 CRC；连续播放到 26.5 小时周期末端的最后 10 秒会被钳 0。
+- 侧车写缓冲（256 KB / 15 s）使 `from` 回放与实时交界处允许极小窗口漏发。
+- 越界拖拽需重建播放引擎，约 1 秒内不可播；前端 EventSource 断线会触发一次完整重建。
+- 拖到很早的位置会一次性重放大量弹幕事件，超长分段下首屏可能较慢。
+
+### 待手工验证（需真实直播与浏览器）
+
+1. 打开预览自动落到直播边缘并显示 LIVE；2. 缓冲内拖动即时生效；3. 拖到缓冲外出现
+“正在定位…”并在重建后落到目标位置，弹幕/SC/礼物与画面一致；4. 暂停状态下越界拖拽保持
+暂停；5. 追到边缘或点“回到直播”后恢复 LIVE；6. 切段后进度条归零重连；7. FLV / TS / fMP4
+三种格式各验证一遍；8. 长时间录制下 2 GiB 上限生效、起点前移；9. 弱网下 EventSource
+断线恢复不抖动。
