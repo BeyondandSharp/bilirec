@@ -53,19 +53,18 @@ Feature keys: `SEGMENT_MODE`, `SEGMENT_MINUTES`, `SEGMENT_SIZE_MB`, `SEGMENT_BY_
 `FLV_DISABLE_SPLIT_ON_ANNEXB`, `BILI_LIVE_API_HOST`, `BILI_LIVE_API_FALLBACK_HOST`,
 `BILI_CDN`, `BILI_CDN_FALLBACK`, `BILI_FORCE_SOURCE`, `BILI_REPLACE_CN01`.
 
-upstream `v0.4.0` 合并新增一个受管非敏感键（schema 已随 `internal/modules/config/config.go`
-的 `os.Getenv` 重新生成登记）：
+预览相关的受管非敏感键（schema 已随 `internal/modules/config/config.go` 的 `os.Getenv`
+重新生成登记）：
 
 | 键 | 类型 | 默认 | 生效 | schema group | 说明 |
 |---|---|---|---|---|---|
-| `PREVIEW_HISTORY_CHUNK_BYTES` | size（字节） | `67108864` | 重启 | `recording` | 单个预览历史 spool 分块文件的字节上限（默认 64 MiB）；≤0 回退默认 |
-| `PREVIEW_HISTORY_DIR` | string | `os.TempDir()/bilirec-preview`（schema 默认空串） | 重启 | `recording` | 预览历史 spool 根目录；每个录制分段在此创建独立子目录，启动时清理残留、分段结束时删除 |
-| `PREVIEW_HISTORY_MAX_BYTES` | size（字节） | `2147483648` | 重启 | `recording` | 单个录制分段预览历史 spool 保留的最大字节数（默认 2 GiB），超出删除最旧分块；≤0 回退默认 |
-| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | number（字节） | `4194304` | 重启 | `recording` | 每个预览 `/preview/.../media` 读取连接落后于历史 spool 写入位置的最大字节数（读端最大落后量）；≤0 回退默认 |
+| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | number（字节） | `4194304` | 重启 | `recording` | 每个预览 `/preview/.../media` 读取连接追到写头后落后于录制写入头的最大字节数（读端最大落后量）；≤0 回退默认 |
+| `PREVIEW_TAIL_MAX_BYTES` | size（字节） | `134217728` | 重启 | `recording` | 每个录制分段共享尾窗（尚未落盘字节的内存副本）的最大字节数（默认 128 MiB）；超出淘汰最旧字节（预览该范围不可回看，录制不受影响）；≤0 回退默认 |
 
 - 上述预览键可写在 `config.json` 或环境变量（优先级不变），修改后进入 `/config`
-  `restart_required`，重启生效。`PREVIEW_HISTORY_DIR` 留空视为默认目录；三个
-  `PREVIEW_HISTORY_*` 键用于服务端历史回看（见 `OPERATIONS-V2.md` §4d、`INTERFACES.md` §8.1）。
+  `restart_required`，重启生效。预览历史直接读录制文件，滞后段读共享尾窗（见
+  `OPERATIONS-V2.md` §4d、`INTERFACES.md` §8.1）；预览不再写磁盘副本，旧的磁盘历史配置键
+  已删除。
 - `SILENT_ACCESS_LOG` **不是本 fork 的受管键**：上游 `v0.4.0` 对该开关的 Skip 时机修复不恢复，
   fork 已在 `63eaf4c` 移除该键，访问日志改由分来源日志承担（D018/D022）。
 - `record_subtitle` **不是**全局受管键：它是开录参数/房间配置（见 `FEATURES-V2.md` §3.5、

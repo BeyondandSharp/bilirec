@@ -36,7 +36,7 @@ func (s *Service) Info(roomID int, from *float64) (Info, error) {
 		return Info{}, ErrNotRecording
 	}
 	seg := r.hist
-	if seg == nil || seg.spool == nil || seg.idx == nil || seg.degraded.Load() {
+	if seg == nil || seg.source == nil || seg.idx == nil || seg.degraded.Load() {
 		s.mu.Unlock()
 		return Info{}, ErrNotRecording
 	}

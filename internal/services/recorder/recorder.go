@@ -324,15 +324,15 @@ func (r *Service) rotate(roomId int, ch <-chan []byte, strategy rs.RecordStrateg
 		// 视频分段未保留时 finalize 会 Discard 对应 sidecar。
 		// Each segment gets its own tail window; preview reads bytes not yet
 		// on disk from it, and the writer releases its buffers on eviction or
-		// Close. Memory is bounded by tailwindow.DefaultMaxBytes.
-		tail := tailwindow.New(tailwindow.DefaultMaxBytes)
+		// Close. Memory is bounded by PREVIEW_TAIL_MAX_BYTES.
+		tail := tailwindow.New(config.PreviewTailMaxBytesFrom(r.cfg))
 		hooks.Tail = tail
 		pipe, err := strategy.BuildPipeline(ctx, outputPath, state, hooks)
 		if err != nil {
 			r.m.RecordingPipelineError(roomId, metrics.ReasonOpen)
 			return fmt.Errorf("无法构建管道：%v", err)
 		}
-		pipe.AddProcessors(r.preview.Tap(roomId, outputPath, strategy.FileExtension(), info.isAudioOnly.Load()))
+		pipe.AddProcessors(r.preview.Tap(roomId, outputPath, strategy.FileExtension(), info.isAudioOnly.Load(), tail))
 		// 字幕在写盘和预览之后：解析失败或变慢不能挡住当前 chunk 的录像与预览。
 		if info.startOptions.recordSubtitle && !info.isAudioOnly.Load() && info.liveSubtitleEnabled.Load() {
 			pipe.AddProcessors(r.subtitles.NewPipelineProcessor(outputPath))

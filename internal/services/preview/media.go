@@ -2,7 +2,6 @@ package preview
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"sync/atomic"
 	"time"
@@ -34,7 +33,7 @@ func (s *Service) OpenMedia(roomID int, from *float64) (Media, error) {
 		return Media{}, ErrNotRecording
 	}
 	seg := r.hist
-	if seg == nil || seg.spool == nil || seg.idx == nil || seg.degraded.Load() {
+	if seg == nil || seg.source == nil || seg.idx == nil || seg.degraded.Load() {
 		s.mu.Unlock()
 		return Media{}, ErrNotRecording
 	}
@@ -45,10 +44,9 @@ func (s *Service) OpenMedia(roomID int, from *float64) (Media, error) {
 	}
 	ext := r.ext
 	idx := seg.idx
-	spool := seg.spool
 	s.mu.Unlock()
 
-	kf, sr, err := s.waitAndOpenMedia(roomID, seg, idx, spool, from)
+	kf, sr, err := s.waitAndOpenMedia(roomID, seg, idx, from)
 	if err != nil {
 		return Media{}, err
 	}
@@ -75,54 +73,41 @@ func (s *Service) OpenMedia(roomID int, from *float64) (Media, error) {
 }
 
 // waitAndOpenMedia resolves the start keyframe (waiting for one if needed) and
-// opens the spool reader, retrying when the spool prunes the resolved keyframe
-// between Resolve and OpenReader.
-func (s *Service) waitAndOpenMedia(roomID int, seg *segmentHistory, idx *Index, spool *Spool, from *float64) (Keyframe, *SpoolReader, error) {
+// opens the history reader over the recording file and the writer's tail
+// window. Historical keyframes are never pruned by a retention cap, so the
+// resolved keyframe stays readable for the life of the segment.
+func (s *Service) waitAndOpenMedia(roomID int, seg *segmentHistory, idx *Index, from *float64) (Keyframe, *historyReader, error) {
 	timeout := s.keyframeWaitTimeout
 	if timeout <= 0 {
 		timeout = defaultKeyframeWaitTimeout
 	}
 	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for attempt := 0; attempt < openMediaMaxRetries; attempt++ {
+	for {
+		if !s.segmentActive(roomID, seg) {
+			return Keyframe{}, nil, ErrNotRecording
+		}
 		var kf Keyframe
-		for {
+		var ok bool
+		if from == nil {
+			kf, ok = idx.Resolve(idx.EdgeSec())
+		} else {
+			kf, ok = idx.Resolve(*from)
+		}
+		if ok {
+			sr, err := s.openHistory(seg, kf.Offset, int64(s.mediaMaxQueuedBytes))
+			if err == nil {
+				return kf, sr, nil
+			}
 			if !s.segmentActive(roomID, seg) {
 				return Keyframe{}, nil, ErrNotRecording
 			}
-			var ok bool
-			if from == nil {
-				kf, ok = idx.Resolve(idx.EdgeSec())
-			} else {
-				kf, ok = idx.Resolve(*from)
-			}
-			if ok {
-				break
-			}
-			if time.Now().After(deadline) {
-				return Keyframe{}, nil, ErrKeyframeTimeout
-			}
-			time.Sleep(keyframePollInterval)
-		}
-		sr, err := spool.OpenReader(kf.Offset, int64(s.mediaMaxQueuedBytes))
-		if err == nil {
-			return kf, sr, nil
-		}
-		lastErr = err
-		switch {
-		case errors.Is(err, ErrSpoolPruned):
-			idx.Prune(spool.Earliest())
-			continue
-		case errors.Is(err, ErrSpoolClosed), errors.Is(err, io.EOF):
-			return Keyframe{}, nil, ErrNotRecording
-		default:
 			return Keyframe{}, nil, err
 		}
+		if time.Now().After(deadline) {
+			return Keyframe{}, nil, ErrKeyframeTimeout
+		}
+		time.Sleep(keyframePollInterval)
 	}
-	if lastErr != nil {
-		return Keyframe{}, nil, fmt.Errorf("预览历史起点解析失败（重试 %d 次）：%w", openMediaMaxRetries, lastErr)
-	}
-	return Keyframe{}, nil, ErrNotRecording
 }
 
 func (s *Service) segmentActive(roomID int, seg *segmentHistory) bool {
@@ -166,11 +151,12 @@ func (s *Service) unregisterMedia(roomID int, id uint64) {
 	s.maybeDeleteLocked(roomID, r)
 }
 
-// mediaBody adapts a tailing SpoolReader into the HTTP response body: it emits
-// the format bootstrap prefix first, then spool bytes starting at the resolved
-// keyframe passed through a Rebaser so the first media unit has timestamp 0.
+// mediaBody adapts a historyReader into the HTTP response body: it emits the
+// format bootstrap prefix first, then recorded stream bytes starting at the
+// resolved keyframe passed through a Rebaser so the first media unit has
+// timestamp 0.
 type mediaBody struct {
-	sr      *SpoolReader
+	sr      *historyReader
 	rebaser Rebaser
 	prefix  []byte
 	out     []byte
@@ -212,10 +198,10 @@ func (r *mediaBody) Read(p []byte) (int, error) {
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				// Segment ended (spool closed) or connection closed.
+				// Segment ended or connection closed.
 				return 0, io.EOF
 			}
-			if errors.Is(err, ErrReaderLagging) || errors.Is(err, ErrSpoolPruned) {
+			if errors.Is(err, ErrReaderLagging) || errors.Is(err, ErrHistoryPruned) {
 				log.Warnf("房间 %d 预览媒体连接 %d 断开：读端落后于历史写头或历史已裁剪（%v）", r.roomID, r.subID, err)
 				return 0, io.EOF
 			}

@@ -2,7 +2,6 @@ package preview
 
 import (
 	"bytes"
-	"io"
 	"math"
 	"testing"
 
@@ -423,7 +422,7 @@ func compareFLVIndex(t *testing.T, label string, want, got *Index, offset1, offs
 	}
 }
 
-func TestSpoolIndexRebaserFLVCompose(t *testing.T) {
+func TestIndexRebaserFLVCompose(t *testing.T) {
 	audioSeq := flvTestTag(flv.TagTypeAudio, 0, []byte{0xAF, 0x00, 0x12, 0x10})
 	key1 := flvTestTag(flv.TagTypeVideo, 1000, []byte{0x17, 0x01, 0x00, 0x00, 0x00, 'K'})
 	audio := flvTestTag(flv.TagTypeAudio, 1040, []byte{0xAF, 0x01, 'a'})
@@ -432,20 +431,12 @@ func TestSpoolIndexRebaserFLVCompose(t *testing.T) {
 	audio2 := flvTestTag(flv.TagTypeAudio, 2040, []byte{0xAF, 0x01, 'b'})
 	stream, offs := flvTestStreamWithHeader(flvTestVideoSeq1, audioSeq, key1, audio, inter, key2, audio2)
 
-	spool, err := NewSpool(t.TempDir(), SpoolOptions{ChunkBytes: 5, MaxBytes: 1 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer spool.Close()
 	idx := NewIndex(FormatFLV, IndexOptions{OriginSec: 1})
-	// Write/feed in pieces that do not line up with spool chunks or FLV tags.
+	// Feed in pieces that do not line up with FLV tags.
 	for i := 0; i < len(stream); i += 7 {
 		end := i + 7
 		if end > len(stream) {
 			end = len(stream)
-		}
-		if _, err := spool.Write(stream[i:end]); err != nil {
-			t.Fatal(err)
 		}
 		idx.Feed(stream[i:end])
 	}
@@ -462,15 +453,7 @@ func TestSpoolIndexRebaserFLVCompose(t *testing.T) {
 	}
 	boot := idx.Bootstrap(kf.Offset)
 
-	r, err := spool.OpenReader(kf.Offset, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	tail := make([]byte, spool.Written()-kf.Offset)
-	if _, err := io.ReadFull(r, tail); err != nil {
-		t.Fatal(err)
-	}
+	tail := stream[kf.Offset:]
 	// Bootstrap + rebased tail must start at timestamp zero.
 	reb := NewRebaser(FormatFLV)
 	out := append([]byte(nil), reb.Feed(boot)...)

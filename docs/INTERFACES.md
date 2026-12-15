@@ -305,7 +305,7 @@ internalStart
 ```
 
 - `format`：`flv` / `ts` / `fmp4`；未知格式按不可预览处理（409）。
-- `startSec`：最早可回看位置（最旧保留关键帧的 `T`；尚无关键帧时取 `originSec`）。
+- `startSec`：最早可回看位置（**分段第一个关键帧**的 `T`；尚无关键帧时取 `originSec`）。
 - `edgeSec`：直播边缘（已观察到的最新媒体单元 `T`）。
 - `originSec`：媒体时间 0 对应的 `T`。
 - `segmentStart`：分段开始时刻（RFC3339）。
@@ -327,10 +327,11 @@ internalStart
   `timestampOffset` 归零）。
 - flv.js / mpegts.js 读不到响应头，客户端需先调用 `/info?from=T` 取得 `resolvedStartSec`，
   再用它请求 `/media?from=` 与 `/events?from=`。
-- 服务端为每个录制分段维护临时历史 spool（见 `OPERATIONS-V2.md` §4d）：`/media` 从关键帧
-  对应的 spool 偏移读起并持续跟随写入尾部，直到分段结束（`io.EOF`）；读端落后写头超过
-  `PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`）或历史已按上限裁剪时断开该连接并记
-  warn（不影响录制）。
+- 历史来源是录制文件与录制写路径共享的尾窗（见 `OPERATIONS-V2.md` §4d）：`/media` 从关键帧
+  对应的录制文件偏移读起（已落盘部分），尚未落盘的滞后段从 writer 内存尾窗读取，并持续跟随
+  写入尾部，直到分段结束（`io.EOF`）；不再另写一份磁盘副本。读端追到写头后落后超过
+  `PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`）时断开该连接并记 warn；录制文件被外部
+  移动/删除或读取失败时该读端按分段结束处理（不影响录制）。
 - 错误：`from` 非法 400；无录制/不可预览（含未知格式、无关键帧超限）409；其他错误 500。
 
 **`GET /events?from=<T>`**
@@ -349,9 +350,10 @@ internalStart
 - 三个响应都设置禁缓存头（`Cache-Control: no-store, no-cache, must-revalidate`、
   `Pragma: no-cache`、`Expires: 0`、`X-Accel-Buffering: no`；SSE 中间件会把
   `Cache-Control` 覆盖为 `no-cache`）；反代必须关闭缓冲/压缩，否则实时性失效。
-- 历史 spool 由录像 pipeline 的 `preview-fanout` processor 异步写入（有界队列，溢出时降级为
-  仅录制并断开预览连接）；不再是 HLS 跟随/文件 tail。实现：`internal/controllers/preview` +
-  `internal/services/preview`（`spool.go`、关键帧索引与三格式 `rebasing.go`）。
+- 预览不再写磁盘历史副本：录像 pipeline 的 `preview-fanout` processor 只把字节放入有界队列
+  异步投喂关键帧索引（溢出时降级为仅录制并结束预览读端）；历史字节来自录制文件与尾窗。
+  实现：`internal/controllers/preview` + `internal/services/preview`（`source.go`、关键帧索引
+  与三格式 `rebasing.go`）。
 
 ### 8.2 AI 字幕 sidecar
 
@@ -399,10 +401,8 @@ internalStart
 
 | 键 | 默认 | 生效 | 说明 |
 |---|---|---|---|
-| `PREVIEW_HISTORY_CHUNK_BYTES` | `67108864` | 重启 | 单个预览历史 spool 分块文件的字节上限（默认 64 MiB）；≤0 时回退默认值 |
-| `PREVIEW_HISTORY_DIR` | `os.TempDir()/bilirec-preview` | 重启 | 预览历史 spool 根目录；每个分段在此创建独立子目录，启动时清理残留、分段结束时删除 |
-| `PREVIEW_HISTORY_MAX_BYTES` | `2147483648` | 重启 | 单个分段预览历史 spool 保留的最大字节数（默认 2 GiB），超出删除最旧分块；≤0 时回退默认值 |
-| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | `4194304` | 重启 | 每个 `/preview/.../media` 读取连接落后于历史 spool 写入位置的最大字节数（读端最大落后量，默认 4 MiB）；≤0 时回退默认值 |
+| `PREVIEW_MEDIA_MAX_QUEUED_BYTES` | `4194304` | 重启 | 每个 `/preview/.../media` 读取连接追到写头后落后于录制写入头的最大字节数（读端最大落后量，默认 4 MiB）；≤0 时回退默认值 |
+| `PREVIEW_TAIL_MAX_BYTES` | `134217728` | 重启 | 每个录制分段共享尾窗（尚未落盘字节的内存副本）的最大字节数（默认 128 MiB）；超出淘汰最旧字节，录制不受影响；≤0 时回退默认值 |
 
 - 这些键在 `config.json`/环境变量中设置，`restart_required` 生效，并登记到 `/config` schema
   （`internal/services/settings/schemagen` 生成）。

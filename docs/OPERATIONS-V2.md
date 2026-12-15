@@ -69,8 +69,8 @@ FEATURES-V2 的房间覆盖始终高于以上全局链（见 §5）。`GET /conf
 - **其余环境类配置**（端口、目录、并发、日志路径/格式/轮转、下载器/修复二进制、FRP、转码等）：
   写入后需要重启进程；`PUT /config` 返回的 `restart_required` 会列出待重启键，重启后清空。API 也以 `restart_required` 字段
   暴露该列表。
-- `PREVIEW_MEDIA_MAX_QUEUED_BYTES`、`PREVIEW_HISTORY_DIR`、`PREVIEW_HISTORY_CHUNK_BYTES`、
-  `PREVIEW_HISTORY_MAX_BYTES`（预览读端最大落后量与历史 spool）同属重启生效配置：写入后出现在
+- `PREVIEW_MEDIA_MAX_QUEUED_BYTES`、`PREVIEW_TAIL_MAX_BYTES`（预览读端最大落后量与共享尾窗
+  内存上限）同属重启生效配置：写入后出现在
   `restart_required`，重启后生效。
 - `GET /settings` 的 `values` 是"全局默认值 + 全局覆盖"合并结果；房间覆盖在解析会话快照时再叠加。
 - 默认文件名模板（CONFIG-V2 §3）：`{roomid}-{uname}/{date}_{time}_{title}`，相对 `OUTPUT_DIR`，`/` 建子目录；
@@ -196,10 +196,11 @@ curl -fsS -b cookies.txt -X PUT -H 'Content-Type: application/json' \
 
 ## 4d. 录制中实时预览与历史回看（仅管理员）
 
-预览由录像 pipeline 的 `preview-fanout` processor 把字节写入服务端临时历史 spool，并同步维护
-内存关键帧索引；`/media` 从解析到的关键帧偏移读 spool，`/info` 暴露段内时间轴。所有位置
-都是**段内时间 `T`（秒）**：`T = originSec + mediaTs`，`originSec` 在分段首次观察到媒体单元时
-固定一次；切段后时间轴按新分段重置。
+预览由录像 pipeline 的 `preview-fanout` processor 把字节投喂给内存关键帧索引；历史媒体直接
+读**录制文件**，尚未落盘的滞后段读录制写路径共享的**内存尾窗**（不额外写磁盘副本）。
+`/media` 从解析到的关键帧偏移读起，`/info` 暴露段内时间轴。所有位置都是**段内时间 `T`（秒）**：
+`T = originSec + mediaTs`，`originSec` 在分段首次观察到媒体单元时固定一次；切段后时间轴按
+新分段重置。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -210,37 +211,47 @@ curl -fsS -b cookies.txt -X PUT -H 'Content-Type: application/json' \
 - 权限：仅 **admin**。未登录 401、viewer 403、房间当前没有可预览的录制/不可预览 409、非法
   房间 ID 或非法 `from` 400。完整 HTTP 契约（响应头 `X-Preview-Start`/`X-Preview-Edge`/
   `X-Preview-Format`、`from` 解析规则、事件去重）见 `docs/INTERFACES.md` §8.1。
-- **历史 spool**：录制期间 tap 的字节按顺序写穿到 `PREVIEW_HISTORY_DIR` 下的临时分段目录
-  （每段 `seg-*` 子目录，默认 `os.TempDir()/bilirec-preview`）。即使没有预览观众也会持续写
-  spool 与喂索引。**启动时**清理残留 `seg-*` 目录（失败仅记日志）；**分段结束时**删除该段
-  目录。分块大小 `PREVIEW_HISTORY_CHUNK_BYTES`（默认 64 MiB），每段保留上限
-  `PREVIEW_HISTORY_MAX_BYTES`（默认 2 GiB，≤0 回退默认）；超过上限时删除最旧分块，索引丢弃
-  对应关键帧，`startSec` 前移到最旧保留分块内的首个关键帧。
-- **不阻塞录制**：spool 写入与索引投喂在独立写协程中执行，tap 只把 chunk 拷贝后放入按字节
-  计上限（约 32 MiB）的有界队列。队列溢出（写盘过慢/磁盘故障）时该分段**降级**：停止历史
-  写入与索引、关闭 spool 使所有预览媒体连接 EOF、记 warn，录制本身不受影响；降级后该分段
-  的 `/media`、`/info` 返回 409，直到切到下一分段。
+- **历史来源（录制文件 + 共享尾窗）**：所有预览位置都是录制 pipeline 写出的流字节偏移，
+  与写入端共享的尾窗偏移一致。已经落盘的字节（`D = StreamOnDisk(录制文件当前大小)`）从
+  录制文件按偏移读取，FLV 开启 `FLV_WRITE_METADATA` 时文件头后的 onMetaData tag 由映射
+  跳过、不会出现在 `/media` 输出中；尚未落盘的滞后段（`pos >= D`）从 writer 的
+  `tailwindow.Window` 内存中读取。**不产生额外磁盘副本、不创建临时预览目录**；即使没有
+  预览观众也会持续喂索引，尾窗本身随录制写路径维持。每个分段的尾窗内存上限由
+  `PREVIEW_TAIL_MAX_BYTES`（默认 128 MiB，≤0 回退默认）控制，正常用量约等于落盘滞后量
+  （15 秒码率 + 8 MiB 写缓冲 + 队列积压）；超过上限时淘汰最旧字节，该范围需等落盘后从
+  文件回看（若已淘汰但尚未落盘，读端会等待其落盘；录制不受影响）。
+- **startSec**：分段首个关键帧的 `T`（不再因旧的历史容量上限前移）；尚无关键帧时取
+  `originSec`。录制文件保留期间整段历史可回看。
+- **文件被移动/删除**：预览历史即录制文件本身；文件被外部移动/删除或读取失败时，该读端按
+  分段结束处理（`io.EOF`，日志含“录制文件已不存在/读取录制文件失败”），录制写路径持有已打开的
+  文件描述符、不受影响，但文件改名/删除可能影响收尾/转码。请保持录制文件原位于分段结束。
+- **不阻塞录制**：索引投喂在独立协程中执行，tap 只把 chunk 拷贝后放入按字节计上限（约
+  32 MiB）的有界队列。队列溢出时该分段**降级**：停止索引、结束所有预览媒体连接（不关闭
+  writer 的尾窗）、记 warn，录制本身不受影响；降级后该分段的 `/media`、`/info` 返回 409，
+  直到切到下一分段。unbind（分段结束）同样结束读端并释放索引，尾窗归 writer 所有由其关闭。
 - **关键帧等待**：分段刚开播尚未索引到关键帧时，`/media` 最多等待约 10 秒，超时返回 409
   （避免刚开播预览直接失败）；`/info` 不等待，尚无关键帧时 `startSec` 取 `originSec`。
-- **落后断开语义**：`PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`，重启生效）现在表示
-  每个 `/media` 读取连接**落后于 spool 写入位置的最大字节数**（读端最大落后量），不再是
+- **落后断开语义**：`PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`，重启生效）表示每个
+  `/media` 读取连接追到写头之后**落后于录制写入头的最大字节数**（读端最大落后量），不再是
   出站队列上限。连接追到写头之后若落后超过该值，服务端断开该连接并记 warn（日志含“读端
-  落后于历史写头或历史已裁剪”）；历史被上限裁剪导致读端位置失效时同样断开。录像与其它连接
-  不受影响，刷新/重连即可（可从 `/info` 重新定位）。弱网或反代缓冲会更快触发，适当调大或
-  修复反代。该键可在 `config.json` 或环境变量设置。
+  落后于历史写头或历史已裁剪”）。录像与其它连接不受影响，刷新/重连即可（可从 `/info`
+  重新定位）。弱网或反代缓冲会更快触发，适当调大或修复反代。该键可在 `config.json` 或环境
+  变量设置。
 - **事件**：带 `from` 时流式回放侧车 JSONL 中 `ts >= from` 的行（绝对 `ts`，不 rebase），
   然后转实时；回放与实时交界由服务端用最近 512 条回放行指纹去重。不带 `from` 保持旧行为
   （最近约 60 秒 catchup + rebase）。`{"type":"segment"}` 不变。侧车写缓冲（256 KB / 15 s）
   滞后，交界处允许极小窗口漏发；更早事件不回放。
 - **已知局限**：
-  - 不是持久化 DVR：spool 仅在当前分段录制期间存在，受 `PREVIEW_HISTORY_MAX_BYTES` 限制；
-    切段后旧分段 spool 删除，进度条按新分段重置。
-  - 磁盘代价：录制期间额外占用一份分段大小的临时空间（上限 2 GiB/分段）；请确保
-    `PREVIEW_HISTORY_DIR` 所在卷有足够空间，或改为独立磁盘/临时目录。
+  - 不是持久化 DVR：历史就是当前分段的录制文件；切段后旧分段不再提供预览（新 `/media`
+    409），进度条按新分段重置。
+  - 文件依赖：录制文件被外部移动/删除后历史失效（读端按分段结束）；预览本身不额外占
+    磁盘，只读取录制文件。
+  - 内存代价：共享尾窗保留尚未落盘的字节，受 `PREVIEW_TAIL_MAX_BYTES` 限制；该值过小会
+    使预览可回看范围变短（旧字节被淘汰，需等落盘或不可回看）。
   - 不支持 Range；`/media` 每个连接独立重建流，越界拖拽需重建播放引擎（约 1 秒内不可播）。
   - 时间轴依赖墙钟测量 `originSec`，含网络突发误差；fMP4 首个 fragment 的 edge 含采样
     时长，突发写入时 `originSec` 会被夹到 0。
-  - 无预览观众也写 spool，长时间录制会持续产生临时磁盘 I/O（受上限约束）。
+  - 无预览观众也持续同步索引（内存操作，不写盘）；尾窗随录制写路径维持，便于随时预览。
 - **反向代理要求（重要）**：SSE 与媒体流都必须关闭代理缓冲，否则画面/弹幕延迟或卡死。
   后端已对相应响应发送 `Cache-Control: no-store`（SSE 中间件为 `no-cache`）与
   `X-Accel-Buffering: no`（nginx 会尊重该响应头），但双保险建议仍显式配置，例如 nginx：
@@ -394,11 +405,9 @@ docker inspect --format '{{.State.Health.Status}}' bilirec
   `LOCAL_LOGS_MAX_SIZE_MB`、`LOCAL_LOGS_MAX_AGE_DAYS`、`LOCAL_LOGS_MAX_BACKUPS`、`LOCAL_LOGS_COMPRESS`、
   `LOCAL_LOGS_GROUPS`、`LOCAL_LOGS_FLUSH_INTERVAL`、`LOCAL_LOGS_BATCH_BYTES`、`LOCAL_LOGS_BUFFER_SIZE`、`LOCAL_LOGS_OVERFLOW`
   （见 §4b；schema 中 group=`logging`，均需重启生效）。
-- 预览相关键（均重启生效，见 §4d）：`PREVIEW_HISTORY_DIR`（默认
-  `os.TempDir()/bilirec-preview`）、`PREVIEW_HISTORY_CHUNK_BYTES`（默认 `67108864` 字节）、
-  `PREVIEW_HISTORY_MAX_BYTES`（默认 `2147483648` 字节，≤0 回退默认）、
-  `PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304` 字节，每个预览 `/media` 读取连接的最大
-  落后量）。
+- 预览相关键（均重启生效，见 §4d）：`PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`
+  字节，每个预览 `/media` 读取连接追到写头后的最大落后量）、`PREVIEW_TAIL_MAX_BYTES`
+  （默认 `134217728` 字节，每个录制分段共享尾窗的内存上限，≤0 回退默认）。
 - 访问日志没有 `SILENT_ACCESS_LOG` 开关：上游 `v0.4.0` 的 Skip 时机修复未恢复（fork 在
   `63eaf4c` 移除该键），访问日志按来源拆分写入（见 §4b、D018/D022）。
 - 字幕相关：`record_subtitle` 不是环境变量/全局键，按次或按房间配置（见 §4e）。
@@ -434,9 +443,10 @@ docker inspect --format '{{.State.Health.Status}}' bilirec
 | 预览 401/403 | 预览仅管理员：未登录 401、viewer 403；用 admin 会话 cookie 重试。 |
 | 预览 409 | 该房间当前没有正在录制的会话、分段未知格式，或刚开播 10 秒内仍未索引到关键帧；先确认正在录制；历史队列溢出降级后该分段不可预览（日志有 `预览历史降级`），等待下一分段。 |
 | 预览画面/弹幕卡顿、延迟越来越大 | 反代缓冲了 SSE/媒体流（见 §4d 的 `proxy_buffering off`/`gzip off`）；或读端太慢导致落后超过 `PREVIEW_MEDIA_MAX_QUEUED_BYTES` 被断开（日志含“读端落后于历史写头或历史已裁剪”），可调大该键后重启或修复反代。 |
-| 预览拖到很早位置从头开始/弹出直播边缘 | 目标早于 `startSec`（已超出 spool 上限或历史起点）按最早可回看处理；查看 `/info` 的 `startSec`/`edgeSec`。 |
+| 预览拖到很早位置从头开始/弹出直播边缘 | 目标早于 `startSec`（分段首个关键帧）按最早可回看处理；查看 `/info` 的 `startSec`/`edgeSec`。 |
 | 预览只看到最近约 60 秒弹幕 | 旧版无 `from` 的 `/events` 连接只补发约 60 秒；新前端始终带 `from` 回放 `ts >= from` 的侧车行（仍受侧车文件本身与 512 条交界去重窗口限制，无持久 DVR）。 |
-| 预览目录占满临时空间 | 预览历史 spool 默认在 `os.TempDir()/bilirec-preview`，录制期间额外占用分段大小（受 `PREVIEW_HISTORY_MAX_BYTES` 限制）；可改 `PREVIEW_HISTORY_DIR` 到独立卷并调小上限后重启。 |
+| 预览尾窗内存占用高 | 共享尾窗保存尚未落盘的字节，上限由 `PREVIEW_TAIL_MAX_BYTES`（默认 128 MiB）控制；超出淘汰最旧字节，录制不受影响。可按内存预算调小后重启。 |
+| 预览历史读取结束（EOF）/ 跳到很早位置无数据 | 录制文件被外部移动或删除时，历史读端按分段结束处理（日志含“录制文件已不存在/读取录制文件失败”）；保持录制文件原位于分段结束。 |
 | `/files/subtitle/...` 返回 400 | 请求的是正在录制的分段；等分段收尾后再取。 |
 | `/files/subtitle/...` 返回 404 | 同目录同名 `.vtt` 不存在：确认房间开启 AI 字幕、本次以 `record_subtitle=true` 启动，或该分段没有有效字幕 cue（无 cue 不落盘）。 |
 | 字幕不生成 | 默认关闭；手动开录需带 `record_subtitle=true`，自动开录需房间配置 `record_subtitle=true`；纯音频不提取。外部下载器/FLV 修复路径的 SEI 保留尚未实机验证，建议原生下载器（见 §4e）。 |

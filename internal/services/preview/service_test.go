@@ -8,17 +8,23 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bilirec/bilirec/internal/modules/config"
+	"github.com/bilirec/bilirec/internal/processors"
+	rs "github.com/bilirec/bilirec/internal/record_strategies"
 	"github.com/bilirec/bilirec/pkg/flv"
+	"github.com/bilirec/bilirec/pkg/logger"
 	"github.com/bilirec/bilirec/pkg/pipeline"
+	"github.com/bilirec/bilirec/pkg/tailwindow"
+	"go.uber.org/fx"
 )
 
 func newTestService(t *testing.T) *Service {
 	t.Helper()
-	return NewService(&config.Config{PreviewHistoryDir: t.TempDir()})
+	return NewService(&config.Config{})
 }
 
 func waitForKeyframe(t *testing.T, h *Service, roomID int) {
@@ -37,22 +43,25 @@ func waitForKeyframe(t *testing.T, h *Service, roomID int) {
 	}
 }
 
-func waitForSpoolWritten(t *testing.T, h *Service, roomID int, want int64) {
+func waitForIndexed(t *testing.T, h *Service, roomID int, want int64) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	var got int64 = -1
 	for {
 		h.mu.Lock()
 		r := h.rooms[roomID]
-		if r != nil && r.hist != nil && r.hist.spool != nil {
-			got = r.hist.spool.Written()
+		if r != nil && r.hist != nil && r.hist.idx != nil {
+			idx := r.hist.idx
+			idx.mu.Lock()
+			got = idx.fedOffset
+			idx.mu.Unlock()
 		}
 		h.mu.Unlock()
 		if got == want {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("room %d spool written=%d want %d", roomID, got, want)
+			t.Fatalf("room %d indexed bytes=%d want %d", roomID, got, want)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -125,7 +134,7 @@ func mustJoin(parts ...[]byte) []byte {
 
 func TestJoinRequiresBoundPath(t *testing.T) {
 	h := newTestService(t)
-	pipe := pipeline.New(h.Tap(8, "a.ts", ".ts", false))
+	pipe := pipeline.New(h.Tap(8, "a.ts", ".ts", false, nil))
 	if err := pipe.Open(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +160,7 @@ func TestJoinWithoutBind(t *testing.T) {
 
 func TestTapOpenProcessClose(t *testing.T) {
 	h := newTestService(t)
-	info := h.Tap(4, "x.ts", ".ts", false)
+	info := h.Tap(4, "x.ts", ".ts", false, nil)
 	pipe := pipeline.New(info)
 	if err := pipe.Open(context.Background()); err != nil {
 		t.Fatal(err)
@@ -171,14 +180,14 @@ func TestTapOpenProcessClose(t *testing.T) {
 	}
 }
 
-func TestZeroSubscribersStillWritesSpoolAndIndex(t *testing.T) {
+func TestZeroSubscribersStillRecordsAndIndexes(t *testing.T) {
 	h := newTestService(t)
 	pipe := mustTap(t, h, 2, "a.fmp4", ".fmp4", false)
 	init := fmp4TestInit([]fmp4TestTrack{{id: 1, timescale: 1000, handler: "vide"}}, nil)
 	moof := fmp4TestMoof(fmp4TestTrafBox(1, 0, nil, fmp4TestTrunFirstFlags(0)))
 	mustProcess(t, pipe, init)
 	mustProcess(t, pipe, moof)
-	waitForSpoolWritten(t, h, 2, int64(len(init)+len(moof)))
+	waitForIndexed(t, h, 2, int64(len(init)+len(moof)))
 	waitForKeyframe(t, h, 2)
 
 	media, err := h.OpenMedia(2, nil)
@@ -256,7 +265,7 @@ func TestTSViewerGetsKeyframeRebased(t *testing.T) {
 	pipe := mustTap(t, h, 7, "a.ts", ".ts", false)
 	stream, offs := testTSKeyframeStream(90_000, 180_000)
 	mustProcess(t, pipe, stream)
-	waitForSpoolWritten(t, h, 7, int64(len(stream)))
+	waitForIndexed(t, h, 7, int64(len(stream)))
 	waitForKeyframe(t, h, 7)
 
 	media, err := h.OpenMedia(7, nil)
@@ -269,7 +278,7 @@ func TestTSViewerGetsKeyframeRebased(t *testing.T) {
 	}
 	// from == nil resolves the latest keyframe: the second PES.
 	wantPESBytes := int(int64(len(stream)) - offs[1])
-	// bootstrap = PAT+PMT (376 bytes), then the spool bytes from the keyframe.
+	// bootstrap = PAT+PMT (376 bytes), then the stream bytes from the keyframe.
 	got := readExact(t, media.Body, 2*tsPacketLen+wantPESBytes)
 	if got[0] != 0x47 || got[tsPacketLen] != 0x47 {
 		t.Fatalf("missing PAT/PMT bootstrap")
@@ -426,65 +435,64 @@ func TestOpenMediaWaitTimeoutAndUnbind(t *testing.T) {
 	})
 }
 
-func TestOpenMediaPruneRetry(t *testing.T) {
+func TestHistoricalKeyframeReadsRecordingFileBeyondTailWindow(t *testing.T) {
 	h := newTestService(t)
-	h.historyChunkBytes = 512
-	h.historyMaxBytes = 1024
-	pipe := mustTap(t, h, 12, "a.flv", ".flv", false)
+	path := filepath.Join(t.TempDir(), "a.flv")
+	tail := tailwindow.New(512)
+	pipe := openWriterTapPipe(t, h, 12, path, ".flv", false, tail,
+		// A 1-byte writer buffer puts every byte on disk immediately so a
+		// tiny tail cap can never leave a gap between disk and window.
+		processors.WithBufferSize(1),
+		processors.WithSkipSmallFlushThreshold(1024),
+	)
 
 	seq := flvTestVideoSeq1
 	parts := [][]byte{flv.NewFileHeaderBytes(), seq}
-	var keys []uint32
 	for i := 0; i < 12; i++ {
 		ts := uint32(i * 1000)
-		keys = append(keys, ts)
 		parts = append(parts, flvKeyTag(ts, byte('A'+i)))
-		// Add filler media (non-keyframe) to grow the spool across chunks.
+		// Add filler media (non-keyframe) to grow the segment.
 		for j := 0; j < 6; j++ {
 			parts = append(parts, flvInterTag(ts+uint32(j*100), byte('a'+i)))
 		}
 	}
 	stream := mustJoin(parts...)
-	mustProcess(t, pipe, stream)
-	waitForSpoolWritten(t, h, 12, int64(len(stream)))
+	feedInChunks(t, pipe, stream, 512)
+	waitForIndexed(t, h, 12, int64(len(stream)))
 	waitForKeyframe(t, h, 12)
 
 	seg := historyOf(t, h, 12)
-	earliest := seg.spool.Earliest()
-	if earliest <= 0 {
-		t.Fatalf("spool did not prune: earliest=%d written=%d", earliest, seg.spool.Written())
+	kfs := seg.idx.Keyframes()
+	if len(kfs) < 2 {
+		t.Fatalf("keyframes=%d want >= 2", len(kfs))
 	}
-	// Inject a stale keyframe older than the retained spool range to force the
-	// Resolve -> OpenReader ErrSpoolPruned -> Prune -> retry path.
-	seg.idx.mu.Lock()
-	seg.idx.keyframes = append([]keyframePoint{{mediaSec: -10, offset: 0}}, seg.idx.keyframes...)
-	seg.idx.mu.Unlock()
+	first := kfs[0]
+	// Make sure the first keyframe was evicted from the tail window and its
+	// bytes are on disk: the reader must take the file branch for it.
+	waitForTailPruned(t, tail, first.Offset)
+	waitForFileStreamEnd(t, path, tail, tail.Head())
+
+	info, err := h.Info(12, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(info.StartSec-first.Sec) > 1e-6 {
+		t.Fatalf("startSec=%v want first keyframe %v", info.StartSec, first.Sec)
+	}
 
 	from := -100.0
 	media, err := h.OpenMedia(12, &from)
 	if err != nil {
-		t.Fatalf("OpenMedia prune retry failed: %v", err)
+		t.Fatalf("OpenMedia failed: %v", err)
 	}
 	defer media.Body.Close()
-	kfs := seg.idx.Keyframes()
-	if len(kfs) == 0 {
-		t.Fatal("no retained keyframes")
-	}
-	if math.Abs(media.StartSec-kfs[0].Sec) > 1e-6 {
-		t.Fatalf("StartSec=%v want retained earliest %v", media.StartSec, kfs[0].Sec)
-	}
-	if kfs[0].Offset < earliest {
-		t.Fatalf("earliest retained keyframe offset %d < spool earliest %d", kfs[0].Offset, earliest)
-	}
-	// The stale keyframe at offset 0 must have been pruned.
-	for _, kf := range kfs {
-		if kf.Offset == 0 && kf.Sec < 0 {
-			t.Fatal("stale keyframe was not pruned")
-		}
+	if math.Abs(media.StartSec-first.Sec) > 1e-6 {
+		t.Fatalf("StartSec=%v want first keyframe %v", media.StartSec, first.Sec)
 	}
 	// The stream starts with an FLV file header and a zero-based media tag.
-	boot := seg.idx.Bootstrap(kfs[0].Offset)
-	hdr := readExact(t, media.Body, len(boot)+len(flvKeyTag(0, 'Z')))
+	boot := seg.idx.Bootstrap(first.Offset)
+	wantLen := len(boot) + int(tail.Head()-first.Offset)
+	hdr := readExact(t, media.Body, wantLen)
 	if !bytes.HasPrefix(hdr, boot) {
 		t.Fatal("missing bootstrap prefix")
 	}
@@ -518,10 +526,7 @@ func TestSlowReaderDisconnectedWhenLagging(t *testing.T) {
 	mb := media.Body.(*mediaBody)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		mb.sr.posMu.Lock()
-		caught := mb.sr.caughtUp
-		mb.sr.posMu.Unlock()
-		if caught {
+		if mb.sr.caughtUp.Load() {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -732,14 +737,173 @@ func TestUnknownFormatReturnsUnsupportedFormat(t *testing.T) {
 	}
 }
 
-func mustTap(t *testing.T, h *Service, roomID int, path, ext string, audioOnly bool) *pipeline.Pipe[[]byte] {
+// openWriterTapPipe builds the test pipeline used by most preview tests: a
+// real buffered writer over a temp file with a shared tail window, followed by
+// the preview tap. Bytes stay in the tail window (the writer buffer is larger
+// than the synthetic streams) unless a test passes writer options that flush
+// them to the file.
+func openWriterTapPipe(t *testing.T, h *Service, roomID int, path, ext string, audioOnly bool, tail *tailwindow.Window, writerOpts ...processors.BufferedStreamWriterOptions) *pipeline.Pipe[[]byte] {
 	t.Helper()
-	pipe := pipeline.New(h.Tap(roomID, path, ext, audioOnly))
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(t.TempDir(), path)
+	}
+	if tail == nil {
+		tail = tailwindow.New(tailwindow.DefaultMaxBytes)
+	}
+	opts := []processors.BufferedStreamWriterOptions{
+		processors.WithTail(tail),
+		processors.WithBufferSize(64 * 1024),
+		processors.WithSkipSmallFlushThreshold(0),
+		processors.WithFlushPeriod(time.Hour),
+		processors.WithSyncPeriod(0),
+		processors.WithColdCacheReleasePeriod(0),
+		processors.WithDropFilePageCache(false),
+		processors.WithSequentialWrite(false),
+	}
+	opts = append(opts, writerOpts...)
+	pipe := pipeline.New(processors.NewBufferedStreamWriter(path, opts...))
+	pipe.AddProcessors(h.Tap(roomID, path, ext, audioOnly, tail))
 	if err := pipe.Open(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pipe.Close)
 	return pipe
+}
+
+func mustTap(t *testing.T, h *Service, roomID int, path, ext string, audioOnly bool) *pipeline.Pipe[[]byte] {
+	t.Helper()
+	return openWriterTapPipe(t, h, roomID, path, ext, audioOnly, nil)
+}
+
+// captureProcessor records the exact stream bytes that entered the writer
+// (after any format-specific preprocessing) so tests can verify what the
+// preview source must reproduce from the file and tail window.
+type captureProcessor struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (c *captureProcessor) Open(context.Context, logger.Logger) error { return nil }
+
+func (c *captureProcessor) Process(_ context.Context, _ logger.Logger, data []byte) ([]byte, error) {
+	c.mu.Lock()
+	c.buf = append(c.buf, data...)
+	c.mu.Unlock()
+	return data, nil
+}
+
+func (c *captureProcessor) Close() error { return nil }
+
+func (c *captureProcessor) bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.buf...)
+}
+
+var (
+	previewConfigOnce sync.Once
+	previewConfigApp  *fx.App
+)
+
+// ensurePreviewConfig boots config.ReadOnly once with writer settings that let
+// fixture-sized streams reach the recording file while the segment is live: a
+// 32 KiB writer buffer and a 1 KiB deferred-file threshold.
+func ensurePreviewConfig(t *testing.T) {
+	t.Helper()
+	previewConfigOnce.Do(func() {
+		dir := t.TempDir()
+		_ = os.Setenv("OUTPUT_DIR", filepath.Join(dir, "records"))
+		_ = os.Setenv("DATABASE_DIR", filepath.Join(dir, "database"))
+		_ = os.Setenv("SECRET_DIR", filepath.Join(dir, "secrets"))
+		_ = os.Setenv("LIVE_STREAM_WRITER_BUFFER_SIZE", "32768")
+		_ = os.Setenv("SKIP_SMALL_FLUSH", "true")
+		_ = os.Setenv("SKIP_SMALL_FLUSH_THRESHOLD", "1024")
+		_ = os.Setenv("LIVE_STREAM_WRITER_FLUSH_PERIOD_SECS", "1")
+		_ = os.Setenv("LIVE_STREAM_WRITER_SYNC_PERIOD_SECS", "0")
+		_ = os.Setenv("LIVE_STREAM_WRITER_COLD_CACHE_RELEASE_SECS", "0")
+		_ = os.Setenv("DROP_FILE_PAGE_CACHE", "false")
+		_ = os.Setenv("SEQUENTIAL_WRITE", "false")
+		app := fx.New(config.Module, fx.NopLogger, fx.Invoke(func(*config.Config) {}))
+		if err := app.Start(context.Background()); err != nil {
+			panic(err)
+		}
+		previewConfigApp = app
+	})
+}
+
+// openStrategyTapPipe builds the real record_strategies pipeline (writer with
+// the shared tail window) and appends the preview tap, optionally inserting a
+// byte-capture processor between the writer and the tap.
+func openStrategyTapPipe(t *testing.T, h *Service, roomID int, outputPath, format string, audioOnly, writeMetadata bool, capture *captureProcessor, tailMaxBytes int64) (*pipeline.Pipe[[]byte], *tailwindow.Window, rs.RecordStrategy) {
+	t.Helper()
+	ensurePreviewConfig(t)
+	var strategy rs.RecordStrategy
+	switch format {
+	case "flv":
+		strategy = rs.NewFlvStrategy(10000)
+	case "ts":
+		strategy = rs.NewHlsTsStrategy(10000)
+	case "fmp4":
+		strategy = rs.NewHlsFmp4Strategy(10000)
+	default:
+		t.Fatalf("unsupported format %q", format)
+	}
+	if tailMaxBytes <= 0 {
+		tailMaxBytes = tailwindow.DefaultMaxBytes
+	}
+	tail := tailwindow.New(tailMaxBytes)
+	pipe, err := strategy.BuildPipeline(context.Background(), outputPath, &rs.RotationState{Data: map[string][]byte{}}, rs.PipelineHooks{
+		Tail:          tail,
+		WriteMetadata: writeMetadata,
+	})
+	if err != nil {
+		_ = strategy.Close()
+		t.Fatal(err)
+	}
+	if capture != nil {
+		pipe.AddProcessors(pipeline.NewProcessorInfo("test-capture", capture))
+	}
+	pipe.AddProcessors(h.Tap(roomID, outputPath, strategy.FileExtension(), audioOnly, tail))
+	if err := pipe.Open(context.Background()); err != nil {
+		_ = strategy.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pipe.Close()
+		_ = strategy.Close()
+	})
+	return pipe, tail, strategy
+}
+
+// waitForFileStreamEnd waits until the recording file contains at least want
+// stream bytes (mapped through any inserted FLV metadata tag).
+func waitForFileStreamEnd(t *testing.T, path string, tail *tailwindow.Window, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var got int64 = -1
+	for {
+		if st, err := os.Stat(path); err == nil {
+			got = tail.StreamOnDisk(st.Size())
+		}
+		if got >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recording file stream end=%d want >= %d", got, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func waitForTailPruned(t *testing.T, tail *tailwindow.Window, offset int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !tail.Pruned(offset) {
+		if time.Now().After(deadline) {
+			t.Fatalf("tail window never evicted stream offset %d (base=%d head=%d)", offset, tail.Base(), tail.Head())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func mustProcess(t *testing.T, pipe *pipeline.Pipe[[]byte], data []byte) {
@@ -782,9 +946,15 @@ func feedInChunks(t *testing.T, pipe *pipeline.Pipe[[]byte], data []byte, chunk 
 func TestFixtureEndToEndFLVSeekAndInfo(t *testing.T) {
 	data := readFixture(t, "flv", "base", "clean.flv")
 	h := newTestService(t)
-	pipe := mustTap(t, h, 20, "rec.flv", ".flv", false)
+	path := filepath.Join(t.TempDir(), "rec.flv")
+	capture := &captureProcessor{}
+	pipe, tail, _ := openStrategyTapPipe(t, h, 20, path, "flv", false, true, capture, 256<<10)
 	feedInChunks(t, pipe, data, 32*1024)
-	waitForSpoolWritten(t, h, 20, int64(len(data)))
+	stream := capture.bytes()
+	if int64(len(stream)) != tail.Head() {
+		t.Fatalf("captured stream=%d bytes, tail head=%d", len(stream), tail.Head())
+	}
+	waitForIndexed(t, h, 20, int64(len(stream)))
 	waitForKeyframe(t, h, 20)
 
 	info, err := h.Info(20, nil)
@@ -803,6 +973,10 @@ func TestFixtureEndToEndFLVSeekAndInfo(t *testing.T) {
 		t.Fatalf("clean.flv fixture exposed %d keyframes, want >= 2", len(kfs))
 	}
 	target := kfs[len(kfs)/2]
+	// Force the historical branch: the keyframe bytes must be on disk and
+	// already evicted from the bounded tail window.
+	waitForFileStreamEnd(t, path, tail, target.Offset+1)
+	waitForTailPruned(t, tail, target.Offset)
 	from := target.Sec
 	resolved, err := h.Info(20, &from)
 	if err != nil {
@@ -823,7 +997,7 @@ func TestFixtureEndToEndFLVSeekAndInfo(t *testing.T) {
 		t.Fatalf("StartSec=%v want %v", media.StartSec, target.Sec)
 	}
 	boot := seg.idx.Bootstrap(target.Offset)
-	wantLen := len(boot) + int(int64(len(data))-target.Offset)
+	wantLen := len(boot) + int(tail.Head()-target.Offset)
 	got := readExact(t, media.Body, wantLen)
 	if !bytes.HasPrefix(got, boot) {
 		t.Fatal("FLV fixture preview missing bootstrap prefix")
@@ -849,6 +1023,53 @@ func TestFixtureEndToEndFLVSeekAndInfo(t *testing.T) {
 	if firstMedia.ts != 0 {
 		t.Fatalf("first media tag ts=%d want 0", firstMedia.ts)
 	}
+
+	// WriteMetadata inserted a fixed-size onMetaData tag right after the
+	// 13-byte FLV header; stream offsets map past it and preview never emits it.
+	if tail.FileOffset(13)-13 <= 0 {
+		t.Fatal("FLV metadata tag insertion not published by the writer")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	hdr := make([]byte, 13)
+	if _, err := f.ReadAt(hdr, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(hdr, stream[:13]) {
+		t.Fatal("recording file header does not match stream header")
+	}
+	tagType := make([]byte, 1)
+	if _, err := f.ReadAt(tagType, 13); err != nil {
+		t.Fatal(err)
+	}
+	if tagType[0] != flv.TagTypeScript {
+		t.Fatalf("file byte at offset 13 type=%d want script tag", tagType[0])
+	}
+	if stream[13] == flv.TagTypeScript {
+		t.Fatal("captured writer stream unexpectedly still contains the source metadata tag")
+	}
+	st, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamOnDisk := tail.StreamOnDisk(st.Size())
+	if streamOnDisk <= 13 {
+		t.Fatalf("recording file stream end=%d, want > 13", streamOnDisk)
+	}
+	n := int(streamOnDisk - 13)
+	if n > len(stream)-13 {
+		n = len(stream) - 13
+	}
+	disk := make([]byte, n)
+	if _, err := f.ReadAt(disk, tail.FileOffset(13)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(disk, stream[13:13+n]) {
+		t.Fatal("stream-to-file offset mapping across the inserted metadata tag mismatch")
+	}
 }
 
 func TestFixtureEndToEndTSSeekAndInfo(t *testing.T) {
@@ -856,9 +1077,12 @@ func TestFixtureEndToEndTSSeekAndInfo(t *testing.T) {
 	seg1 := readFixture(t, "hls", "ts", "seg001.ts")
 	data := mustJoin(seg0, seg1)
 	h := newTestService(t)
-	pipe := mustTap(t, h, 21, "rec.ts", ".ts", false)
+	path := filepath.Join(t.TempDir(), "rec.ts")
+	capture := &captureProcessor{}
+	pipe, tail, _ := openStrategyTapPipe(t, h, 21, path, "ts", false, false, capture, 64<<10)
 	feedInChunks(t, pipe, data, 32*1024)
-	waitForSpoolWritten(t, h, 21, int64(len(data)))
+	stream := capture.bytes()
+	waitForIndexed(t, h, 21, int64(len(stream)))
 	waitForKeyframe(t, h, 21)
 
 	info, err := h.Info(21, nil)
@@ -877,6 +1101,8 @@ func TestFixtureEndToEndTSSeekAndInfo(t *testing.T) {
 		t.Fatalf("ts fixtures exposed %d keyframes, want >= 2", len(kfs))
 	}
 	target := kfs[1]
+	waitForFileStreamEnd(t, path, tail, target.Offset+1)
+	waitForTailPruned(t, tail, target.Offset)
 	from := target.Sec
 	resolved, err := h.Info(21, &from)
 	if err != nil {
@@ -897,7 +1123,7 @@ func TestFixtureEndToEndTSSeekAndInfo(t *testing.T) {
 	if len(boot) == 0 {
 		t.Fatal("missing TS bootstrap PAT/PMT")
 	}
-	got := readExact(t, media.Body, len(boot)+20*tsPacketLen)
+	got := readExact(t, media.Body, len(boot)+int(tail.Head()-target.Offset))
 	if !bytes.HasPrefix(got, boot) {
 		t.Fatal("TS fixture preview missing PAT/PMT bootstrap")
 	}
@@ -912,11 +1138,17 @@ func TestFixtureEndToEndFMP4SeekAndInfo(t *testing.T) {
 	init := readFixture(t, "hls", "fmp4", "init.mp4")
 	seg0 := readFixture(t, "hls", "fmp4", "seg000.m4s")
 	seg1 := readFixture(t, "hls", "fmp4", "seg001.m4s")
-	data := mustJoin(init, seg0, seg1)
 	h := newTestService(t)
-	pipe := mustTap(t, h, 22, "rec.fmp4", ".fmp4", false)
-	feedInChunks(t, pipe, data, 32*1024)
-	waitForSpoolWritten(t, h, 22, int64(len(data)))
+	path := filepath.Join(t.TempDir(), "rec.fmp4")
+	capture := &captureProcessor{}
+	pipe, tail, _ := openStrategyTapPipe(t, h, 22, path, "fmp4", false, false, capture, 64<<10)
+	// The HLS fMP4 pipeline expects complete boxes per Process call; feed the
+	// playlist's init and media segments as separate chunks.
+	for _, seg := range [][]byte{init, seg0, seg1} {
+		mustProcess(t, pipe, seg)
+	}
+	stream := capture.bytes()
+	waitForIndexed(t, h, 22, int64(len(stream)))
 	waitForKeyframe(t, h, 22)
 
 	info, err := h.Info(22, nil)
@@ -935,6 +1167,8 @@ func TestFixtureEndToEndFMP4SeekAndInfo(t *testing.T) {
 		t.Fatalf("fmp4 fixtures exposed %d keyframes, want >= 2", len(kfs))
 	}
 	target := kfs[1]
+	waitForFileStreamEnd(t, path, tail, target.Offset+1)
+	waitForTailPruned(t, tail, target.Offset)
 	from := target.Sec
 	resolved, err := h.Info(22, &from)
 	if err != nil {
@@ -955,7 +1189,7 @@ func TestFixtureEndToEndFMP4SeekAndInfo(t *testing.T) {
 	if !bytes.Equal(boot, init) {
 		t.Fatalf("fMP4 bootstrap is not the init segment (%d bytes vs %d)", len(boot), len(init))
 	}
-	got := readExact(t, media.Body, len(boot)+4096)
+	got := readExact(t, media.Body, len(boot)+int(tail.Head()-target.Offset))
 	if !bytes.HasPrefix(got, init) {
 		t.Fatal("fMP4 preview missing init segment")
 	}

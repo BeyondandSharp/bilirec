@@ -29,7 +29,8 @@
 合并 upstream `v0.4.0`（见 D022）后新增的 Go 结构：
 
 - `internal/services/preview` + `internal/controllers/preview`：录制中预览与历史回看（pipeline
-  fanout 写入临时历史 spool + 关键帧索引；`/preview/rooms/{id}/info` 时间轴、
+  fanout 只异步投喂关键帧索引；历史读录制文件、滞后段读共享尾窗；
+  `/preview/rooms/{id}/info` 时间轴、
   `/media?from=` 关键帧起播与三格式归零、`/events?from=` 侧车回放与交界去重）；
 - `internal/services/subtitle`：AI 字幕 SEI 扫描与同名 `.vtt` sidecar（`record_subtitle`）；
 - `pkg/sei`：H.264/H.265 SEI（AVCC/Annex-B、RBSP）解析；
@@ -134,7 +135,7 @@ scripts/gen_hls_fixtures.sh --check
 `/config/secrets`/来源优先级/默认文件名/转码能力 → 预览鉴权（未登录 401 / viewer 403 /
 admin 无录制 409）→ `GET /files/subtitle/{不存在路径}` 404 → `/files/browse` 的
 `start`/`end` 过滤（含目录不受影响、非法格式与 `start>end` 400）→ `/config` schema 含
-`PREVIEW_MEDIA_MAX_QUEUED_BYTES`、`PREVIEW_HISTORY_*` → 可选真实直播录制。
+`PREVIEW_MEDIA_MAX_QUEUED_BYTES`、`PREVIEW_TAIL_MAX_BYTES` → 可选真实直播录制。
 
 | 变量 | 说明 |
 |---|---|

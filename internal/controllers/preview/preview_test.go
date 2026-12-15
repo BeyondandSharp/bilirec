@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/bilirec/bilirec/internal/modules/config"
+	"github.com/bilirec/bilirec/internal/processors"
 	pvs "github.com/bilirec/bilirec/internal/services/preview"
 	"github.com/bilirec/bilirec/pkg/flv"
 	"github.com/bilirec/bilirec/pkg/pipeline"
+	"github.com/bilirec/bilirec/pkg/tailwindow"
 	"github.com/gofiber/fiber/v3"
 	"go.uber.org/fx"
 )
@@ -33,7 +35,7 @@ func withPreviewTestConfig(t *testing.T) {
 
 func newControllerTestService(t *testing.T) *pvs.Service {
 	t.Helper()
-	return pvs.NewService(&config.Config{PreviewHistoryDir: t.TempDir()})
+	return pvs.NewService(&config.Config{})
 }
 
 func ctrlFLVTag(tagType byte, ts uint32, data []byte) []byte {
@@ -74,7 +76,24 @@ func ctrlJoin(parts ...[]byte) []byte {
 
 func openCtrlTap(t *testing.T, svc *pvs.Service, roomID int, path, ext string, audioOnly bool) *pipeline.Pipe[[]byte] {
 	t.Helper()
-	pipe := pipeline.New(svc.Tap(roomID, path, ext, audioOnly))
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(t.TempDir(), path)
+	}
+	tail := tailwindow.New(tailwindow.DefaultMaxBytes)
+	// A real writer + tap pipeline over a temporary file: the writer records
+	// bytes and owns the shared tail window the preview reads from.
+	writer := processors.NewBufferedStreamWriter(path,
+		processors.WithTail(tail),
+		processors.WithBufferSize(64*1024),
+		processors.WithSkipSmallFlushThreshold(0),
+		processors.WithFlushPeriod(time.Hour),
+		processors.WithSyncPeriod(0),
+		processors.WithColdCacheReleasePeriod(0),
+		processors.WithDropFilePageCache(false),
+		processors.WithSequentialWrite(false),
+	)
+	pipe := pipeline.New(writer)
+	pipe.AddProcessors(svc.Tap(roomID, path, ext, audioOnly, tail))
 	if err := pipe.Open(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -2,9 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 )
 
 var ReadOnly *GlobalReadOnly = nil
@@ -33,9 +30,8 @@ const (
 	defaultDanmakuChanBufferSize                               = 256
 	defaultDanmakuBytesPoolSize                                = 4 * 1024 // 4KB per danmaku fragment buffer
 	defaultDanmakuOverflowPolicy                               = "drop"
-	defaultPreviewMediaMaxQueuedBytes                          = 4 * 1024 * 1024 // per preview /media reader max lag behind spool write head
-	defaultPreviewHistoryChunkBytes                            = 64 << 20        // 64MiB per preview history spool chunk
-	defaultPreviewHistoryMaxBytes                        int64 = 2 << 30         // 2GiB per-segment preview history cap
+	defaultPreviewMediaMaxQueuedBytes                          = 4 * 1024 * 1024 // per preview /media reader max lag behind the recording write head
+	defaultPreviewTailMaxBytes                           int64 = 128 << 20       // 128MiB per-segment shared tail window memory cap
 )
 
 // for global readonly access
@@ -278,7 +274,7 @@ func (g *GlobalReadOnly) PreviewMediaMaxQueuedBytes() int {
 }
 
 // PreviewMediaMaxQueuedBytesFrom resolves the per-preview-connection max lag in
-// bytes behind the history spool write head.
+// bytes behind the history write head.
 func PreviewMediaMaxQueuedBytesFrom(cfg *Config) int {
 	if cfg == nil || cfg.PreviewMediaMaxQueuedBytes <= 0 {
 		return defaultPreviewMediaMaxQueuedBytes
@@ -286,48 +282,17 @@ func PreviewMediaMaxQueuedBytesFrom(cfg *Config) int {
 	return cfg.PreviewMediaMaxQueuedBytes
 }
 
-// DefaultPreviewHistoryDir returns the default parent directory for per-segment
-// preview history spools.
-func DefaultPreviewHistoryDir() string {
-	return filepath.Join(os.TempDir(), "bilirec-preview")
+func (g *GlobalReadOnly) PreviewTailMaxBytes() int64 {
+	return PreviewTailMaxBytesFrom(g.config)
 }
 
-func (g *GlobalReadOnly) PreviewHistoryDir() string {
-	return PreviewHistoryDirFrom(g.config)
-}
-
-// PreviewHistoryDirFrom resolves the preview history spool root directory.
-func PreviewHistoryDirFrom(cfg *Config) string {
-	if cfg == nil || strings.TrimSpace(cfg.PreviewHistoryDir) == "" {
-		return DefaultPreviewHistoryDir()
+// PreviewTailMaxBytesFrom resolves the per-segment shared tail window memory
+// cap; non-positive values fall back to the default (128MiB).
+func PreviewTailMaxBytesFrom(cfg *Config) int64 {
+	if cfg == nil || cfg.PreviewTailMaxBytes <= 0 {
+		return defaultPreviewTailMaxBytes
 	}
-	return strings.TrimSpace(cfg.PreviewHistoryDir)
-}
-
-func (g *GlobalReadOnly) PreviewHistoryChunkBytes() int {
-	return PreviewHistoryChunkBytesFrom(g.config)
-}
-
-// PreviewHistoryChunkBytesFrom resolves the per-chunk byte cap of a preview
-// history spool; non-positive values fall back to the default (64MiB).
-func PreviewHistoryChunkBytesFrom(cfg *Config) int {
-	if cfg == nil || cfg.PreviewHistoryChunkBytes <= 0 {
-		return defaultPreviewHistoryChunkBytes
-	}
-	return cfg.PreviewHistoryChunkBytes
-}
-
-func (g *GlobalReadOnly) PreviewHistoryMaxBytes() int64 {
-	return PreviewHistoryMaxBytesFrom(g.config)
-}
-
-// PreviewHistoryMaxBytesFrom resolves the per-segment preview history byte cap;
-// non-positive values fall back to the default (2GiB).
-func PreviewHistoryMaxBytesFrom(cfg *Config) int64 {
-	if cfg == nil || cfg.PreviewHistoryMaxBytes <= 0 {
-		return defaultPreviewHistoryMaxBytes
-	}
-	return cfg.PreviewHistoryMaxBytes
+	return cfg.PreviewTailMaxBytes
 }
 
 func (g *GlobalReadOnly) Validate() error {
@@ -428,11 +393,8 @@ func (g *GlobalReadOnly) Validate() error {
 	if g.config.PreviewMediaMaxQueuedBytes <= 0 {
 		log.Warnf("PREVIEW_MEDIA_MAX_QUEUED_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewMediaMaxQueuedBytes, defaultPreviewMediaMaxQueuedBytes)
 	}
-	if g.config.PreviewHistoryChunkBytes <= 0 {
-		log.Warnf("PREVIEW_HISTORY_CHUNK_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewHistoryChunkBytes, defaultPreviewHistoryChunkBytes)
-	}
-	if g.config.PreviewHistoryMaxBytes <= 0 {
-		log.Warnf("PREVIEW_HISTORY_MAX_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewHistoryMaxBytes, defaultPreviewHistoryMaxBytes)
+	if g.config.PreviewTailMaxBytes <= 0 {
+		log.Warnf("PREVIEW_TAIL_MAX_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewTailMaxBytes, defaultPreviewTailMaxBytes)
 	}
 	// Reject protocol-mismatch configs between FRP backend mode and Fiber listener mode.
 	if g.config.ServerCrt != "" && g.config.ServerKey != "" && g.config.FRPEnabled && !g.config.FRPHttps {

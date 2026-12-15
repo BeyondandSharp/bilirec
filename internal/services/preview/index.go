@@ -46,7 +46,7 @@ type IndexOptions struct {
 type Keyframe struct {
 	// Sec is the segment time T in seconds (>= 0, originSec + mediaTs).
 	Sec float64
-	// Offset is the global spool offset of the first byte of the playable stream
+	// Offset is the global stream offset of the first byte of the playable stream
 	// starting at this keyframe (FLV tag start, TS PES start packet, fMP4 moof start).
 	Offset int64
 }
@@ -62,16 +62,16 @@ type keyframePoint struct {
 
 // indexParser incrementally parses one container format and reports media units
 // and keyframes into its owning Index. feed receives contiguous chunks starting
-// at the given global spool offset; bootstrap returns the format-specific
+// at the given global stream offset; bootstrap returns the format-specific
 // stream prefix for a stream starting at startOffset.
 type indexParser interface {
 	feed(chunk []byte, offset int64)
 	bootstrap(startOffset int64) []byte
 }
 
-// Index incrementally indexes a segment's keyframes as tap bytes are appended
-// to a Spool. It maintains T (segment time) -> spool offset for keyframes, the
-// live edge T, and the bootstrap prefix needed to start playback at a keyframe.
+// Index incrementally indexes a segment's keyframes as stream bytes arrive.
+// It maintains T (segment time) -> stream offset for keyframes, the live edge
+// T, and the bootstrap prefix needed to start playback at a keyframe.
 //
 // The index is safe for concurrent Feed/Resolve/Prune/Bootstrap calls.
 type Index struct {
@@ -88,7 +88,7 @@ type Index struct {
 }
 
 // NewIndex creates an empty index for format. Feed must be called with the
-// segment's bytes from spool offset 0, in order, without gaps.
+// segment's bytes from stream offset 0, in order, without gaps.
 func NewIndex(format Format, opts IndexOptions) *Index {
 	idx := &Index{
 		format:    format,
@@ -112,7 +112,7 @@ func (idx *Index) Format() Format {
 }
 
 // Feed parses the next contiguous chunk of the segment stream. Chunks must be
-// fed in spool order starting from offset 0; the index tracks the offsets itself.
+// fed in stream order starting from offset 0; the index tracks the offsets itself.
 func (idx *Index) Feed(chunk []byte) {
 	if len(chunk) == 0 {
 		return
@@ -167,9 +167,8 @@ func (idx *Index) addKeyframeLocked(mediaSec float64, offset int64) {
 	idx.keyframes = append(idx.keyframes, keyframePoint{mediaSec: mediaSec, offset: offset})
 }
 
-// Prune drops keyframes whose spool offset is older than earliestOffset. Call
-// it after the Spool deletes old chunks; StartSec then moves to the first
-// retained keyframe.
+// Prune drops keyframes whose stream offset is older than earliestOffset.
+// StartSec then moves to the first retained keyframe.
 func (idx *Index) Prune(earliestOffset int64) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
