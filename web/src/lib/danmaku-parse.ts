@@ -80,6 +80,16 @@ export interface ParseJsonlDanmakuOptions {
    * monotonic nonce so overlay/chat row ids stay unique across messages.
    */
   streamEventNonce?: number | string
+  /**
+   * Live preview absolute-timeline mode: subtract this base (the current media
+   * stream's absolute start T) from every event `ts`, yielding video-relative time.
+   */
+  timeOffsetSec?: number
+  /**
+   * Drop timed rows whose absolute `ts` is below this threshold (events before the
+   * current stream start have no corresponding video frame).
+   */
+  minTsSec?: number
 }
 
 export type ParseJsonlDanmakuResult =
@@ -236,8 +246,13 @@ export function parseJsonlDanmaku(
           title: asString(obj.title),
           startTime: asString(obj.start_time),
         }
-      } else {
-        const ts = asNumber(obj.ts)
+      } else if (
+        options?.minTsSec == null ||
+        asNumber(obj.ts) >= options.minTsSec
+      ) {
+        const rawTs = asNumber(obj.ts)
+        const ts =
+          options?.timeOffsetSec != null ? rawTs - options.timeOffsetSec : rawTs
         const timeMs = Math.round(ts * 1000)
         const userInfo =
           obj.user_info && typeof obj.user_info === "object"

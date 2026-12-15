@@ -120,12 +120,28 @@ class ApiClient {
     return `${this.originBase()}/files/subtitle/${encodeFilePath(path)}`;
   }
 
-  previewMediaUrl(roomId: number): string {
-    return `${this.originBase()}/preview/rooms/${roomId}/media`;
+  previewInfoUrl(roomId: number, fromSec?: number): string {
+    const base = `${this.originBase()}/preview/rooms/${roomId}/info`;
+    return fromSec == null || !Number.isFinite(fromSec)
+      ? base
+      : `${base}?from=${encodeURIComponent(String(fromSec))}`;
   }
 
-  previewEventsUrl(roomId: number): string {
-    return `${this.originBase()}/preview/rooms/${roomId}/events`;
+  previewMediaUrl(roomId: number, fromSec?: number): string {
+    const base = `${this.originBase()}/preview/rooms/${roomId}/media`;
+    const params: string[] = [];
+    if (fromSec != null && Number.isFinite(fromSec)) {
+      params.push(`from=${encodeURIComponent(String(fromSec))}`);
+    }
+    params.push(`t=${Date.now()}`);
+    return `${base}?${params.join("&")}`;
+  }
+
+  previewEventsUrl(roomId: number, fromSec?: number): string {
+    const base = `${this.originBase()}/preview/rooms/${roomId}/events`;
+    return fromSec == null || !Number.isFinite(fromSec)
+      ? base
+      : `${base}?from=${encodeURIComponent(String(fromSec))}`;
   }
 
   // Token is handled by an HttpOnly cookie set by the server. We don't store it client-side.

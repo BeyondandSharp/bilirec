@@ -6,7 +6,8 @@ export function attachFmp4Live(
   video: HTMLVideoElement,
   url: string,
   onGone: () => void,
-  keepSeconds: number = PREVIEW_KEEP_SECONDS_DEFAULT
+  getKeepSeconds: () => number = () => PREVIEW_KEEP_SECONDS_DEFAULT,
+  autoplay = true
 ): () => void {
   const ac = new AbortController()
   let stopped = false
@@ -30,7 +31,7 @@ export function attachFmp4Live(
     }
   }
 
-  void play(video, url, mediaSource, ac.signal, keepSeconds)
+  void play(video, url, mediaSource, ac.signal, getKeepSeconds, autoplay)
     .then(() => {
       if (!stopped) {
         warnPreviewSessionEnd("fmp4_stream_end", video)
@@ -55,7 +56,8 @@ async function play(
   url: string,
   mediaSource: MediaSource,
   signal: AbortSignal,
-  keepSeconds: number
+  getKeepSeconds: () => number,
+  autoplay: boolean
 ): Promise<void> {
   const sourceOpen = new Promise<void>((resolve, reject) => {
     const onOpen = () => {
@@ -82,7 +84,7 @@ async function play(
   let initialPlayDone = false
 
   const tryInitialPlay = () => {
-    if (initialPlayDone || !video.paused) return
+    if (!autoplay || initialPlayDone || !video.paused) return
     initialPlayDone = true
     void video.play().catch(() => {})
   }
@@ -92,7 +94,7 @@ async function play(
     while (pending.length > 0) {
       const next = pending.shift()!
       await append(sb, next)
-      await trimPreviewMseBuffer(video, sb, keepSeconds)
+      await trimPreviewMseBuffer(video, sb, getKeepSeconds())
     }
   }
 

@@ -8,7 +8,7 @@ const TRIM_POLL_MS = 400
  */
 export function installPreviewMseCapture(
   video: HTMLVideoElement,
-  keepSeconds: number
+  getKeepSeconds: () => number
 ): () => void {
   const sourceBuffers: SourceBuffer[] = []
   const proto = MediaSource.prototype
@@ -18,7 +18,7 @@ export function installPreviewMseCapture(
     const sb = original.call(this, mime)
     sourceBuffers.push(sb)
     const onUpdateEnd = () => {
-      void trimPreviewMseBuffer(video, sb, keepSeconds)
+      void trimPreviewMseBuffer(video, sb, getKeepSeconds())
     }
     sb.addEventListener("updateend", onUpdateEnd)
     return sb
@@ -26,7 +26,7 @@ export function installPreviewMseCapture(
 
   const trimTimer = window.setInterval(() => {
     for (const sb of sourceBuffers) {
-      void trimPreviewMseBuffer(video, sb, keepSeconds)
+      void trimPreviewMseBuffer(video, sb, getKeepSeconds())
     }
   }, TRIM_POLL_MS)
 

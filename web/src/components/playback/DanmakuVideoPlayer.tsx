@@ -39,9 +39,8 @@ import {
   SubtitlesSlashIcon,
 } from "@phosphor-icons/react"
 import { PreviewDvrRange, PreviewLiveStatus } from "@/components/playback/PreviewDvrRange"
-import { usePreviewDvr } from "@/hooks/use-preview-dvr"
+import { usePreviewDvr, type PreviewDvrState } from "@/hooks/use-preview-dvr"
 import { EventOverlayLayer, type OverlayLayout } from "@/components/playback/EventOverlayLayer"
-import { clampPreviewTime, seekPreview } from "@/lib/preview-dvr"
 import { PlaybackChatList } from "@/components/playback/PlaybackChatList"
 import { PlaybackSubtitleOverlay } from "@/components/playback/PlaybackSubtitleOverlay"
 import { PlaybackSettingsDialog } from "@/components/playback/PlaybackSettingsDialog"
@@ -57,7 +56,11 @@ import {
   mergeStreamOverlays,
   parseJsonlDanmaku,
 } from "@/lib/danmaku-parse"
-import { previewSseType, usePreview, type PreviewFormat } from "@/hooks/use-preview"
+import {
+  usePreview,
+  type PreviewEventContext,
+  type PreviewFormat,
+} from "@/hooks/use-preview"
 import {
   loadPreviewKeepSeconds,
   savePreviewKeepSeconds,
@@ -392,9 +395,7 @@ export function DanmakuVideoPlayer({
   })
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [previewKeepSeconds, setPreviewKeepSeconds] = useState(() => loadPreviewKeepSeconds())
-  const previewDvr = usePreviewDvr(videoRef, !!preview, previewKeepSeconds)
-  const previewDvrRef = useRef(previewDvr)
-  previewDvrRef.current = previewDvr
+  const previewDvrRef = useRef<PreviewDvrState | null>(null)
 
   const showAudioOnlyPlayback =
     audioOnlyFileByName || previewAudioOnly || audioOnlyPlayback
@@ -418,9 +419,7 @@ export function DanmakuVideoPlayer({
       if (typeof t !== "number" || !Number.isFinite(t)) return
       event.stopImmediatePropagation()
       event.preventDefault()
-      if (!video) return
-      previewDvrRef.current.leaveLiveSync()
-      seekPreview(video, t)
+      previewDvrRef.current?.seekVideoTime(t)
     }
     host.addEventListener("mediaseekrequest", onSeek, true)
     return () => host.removeEventListener("mediaseekrequest", onSeek, true)
@@ -572,59 +571,79 @@ export function DanmakuVideoPlayer({
     }
   }, [])
 
-  // Live-preview wiring: SSE events from usePreview drive the danmaku pipeline
-  // (segment rotation resets it; danmaku lines stream in live).
-  usePreview(videoRef, preview ?? null, previewKeepSeconds, (raw: string) => {
-    const type = previewSseType(raw)
-    if (type === undefined) return
-    if (type === "segment") {
-      bulletsRef.current = []
-      vodListPreparedRef.current = false
-      listReadyRef.current = false
-      previewStreamEventSeqRef.current = 0
-      setOverlays([])
-      setChatItems([])
-      setSeekEpoch((n) => n + 1)
-      const dm = danmakuRef.current
-      if (dm) {
-        dm.clear()
-        if (danmakuAreaRef.current) {
-          prepareDanmakuVodList(dm, danmakuAreaRef.current)
-          vodListPreparedRef.current = true
-        }
-      }
-      return
-    }
-    previewStreamEventSeqRef.current += 1
-    const parsed = parseJsonlDanmaku(raw.endsWith("\n") ? raw : `${raw}\n`, {
-      streamEventNonce: previewStreamEventSeqRef.current,
-    })
-    if (parsed.bullets && parsed.bullets.length > 0) {
-      const chunk = parsed.bullets
-      bulletsRef.current.push(...chunk)
-      const dm = danmakuRef.current
-      if (dm) {
-        if (!vodListPreparedRef.current) {
-          prepareDanmakuVodList(dm, danmakuAreaRef.current)
-          vodListPreparedRef.current = true
-        }
-        dm.list.load(
-          styleDanmakuItemsForEngine(chunk, injectStyleRef.current, getEmoteRenderContext())
-        )
+  // Reset the live-preview danmaku / overlay / chat pipeline. Called when the
+  // preview stream is rebuilt (out-of-buffer seek reconnect or segment rotation);
+  // the server replays events from the new stream start afterwards.
+  const resetPreviewEvents = useCallback(() => {
+    bulletsRef.current = []
+    vodListPreparedRef.current = false
+    listReadyRef.current = false
+    previewStreamEventSeqRef.current = 0
+    lastDanmakuTickMsRef.current = null
+    setOverlays([])
+    setChatItems([])
+    setSeekEpoch((n) => n + 1)
+    const dm = danmakuRef.current
+    if (dm) {
+      dm.clear()
+      clearDanmakuOverlapQueue(dm)
+      if (danmakuAreaRef.current) {
+        prepareDanmakuVodList(dm, danmakuAreaRef.current)
+        vodListPreparedRef.current = true
       }
     }
-    if (parsed.overlays.length > 0) {
-      setOverlays((prev) => mergeStreamOverlays(prev, parsed.overlays))
-    }
-    if (parsed.chatItems.length > 0) {
-      setChatItems((prev) => mergeStreamChatItems(prev, parsed.chatItems))
-    }
-    if (parsed.meta) {
-      setMeta(parsed.meta)
-    }
-    listReadyRef.current = true
-    setDanmakuStatus("ready")
-  }, preview ? onPreviewEnded : undefined)
+  }, [])
+
+  // Live-preview wiring: SSE events from usePreview drive the danmaku pipeline.
+  // Event `ts` values are absolute segment time T; parse with `timeOffsetSec`
+  // (streamStartSec) so downstream consumers stay on the video timeline.
+  const previewSession = usePreview(
+    videoRef,
+    preview ?? null,
+    previewKeepSeconds,
+    (raw: string, ctx: PreviewEventContext) => {
+      previewStreamEventSeqRef.current += 1
+      const parsed = parseJsonlDanmaku(raw.endsWith("\n") ? raw : `${raw}\n`, {
+        streamEventNonce: previewStreamEventSeqRef.current,
+        timeOffsetSec: ctx.streamStartSec ?? undefined,
+        minTsSec: ctx.streamStartSec ?? undefined,
+      })
+      if (parsed.bullets && parsed.bullets.length > 0) {
+        const chunk = parsed.bullets
+        bulletsRef.current.push(...chunk)
+        const dm = danmakuRef.current
+        if (dm) {
+          if (!vodListPreparedRef.current) {
+            prepareDanmakuVodList(dm, danmakuAreaRef.current)
+            vodListPreparedRef.current = true
+          }
+          dm.list.load(
+            styleDanmakuItemsForEngine(chunk, injectStyleRef.current, getEmoteRenderContext())
+          )
+        }
+      }
+      if (parsed.overlays.length > 0) {
+        setOverlays((prev) => mergeStreamOverlays(prev, parsed.overlays))
+      }
+      if (parsed.chatItems.length > 0) {
+        setChatItems((prev) => mergeStreamChatItems(prev, parsed.chatItems))
+      }
+      if (parsed.meta) {
+        setMeta(parsed.meta)
+      }
+      listReadyRef.current = true
+      setDanmakuStatus("ready")
+    },
+    preview ? onPreviewEnded : undefined,
+    resetPreviewEvents
+  )
+  const previewDvr = usePreviewDvr(
+    videoRef,
+    !!preview,
+    previewKeepSeconds,
+    previewSession
+  )
+  previewDvrRef.current = previewDvr
 
   const previewRoomId = preview?.roomId
   const previewRecordDanmaku = !!preview?.recordDanmaku
@@ -1714,8 +1733,7 @@ export function DanmakuVideoPlayer({
     }
     const seekBy = (offset: number) => {
       if (preview) {
-        previewDvrRef.current.leaveLiveSync()
-        video.currentTime = clampPreviewTime(video, video.currentTime + offset)
+        previewDvrRef.current?.seekVideoTime(video.currentTime + offset)
         return
       }
       const duration = video.duration
@@ -1738,8 +1756,7 @@ export function DanmakuVideoPlayer({
     setActionHandler("seekto", (details) => {
       if (details.seekTime == null) return
       if (preview) {
-        previewDvrRef.current.leaveLiveSync()
-        video.currentTime = clampPreviewTime(video, details.seekTime)
+        previewDvrRef.current?.seekVideoTime(details.seekTime)
         return
       }
       const duration = video.duration
@@ -2267,7 +2284,6 @@ export function DanmakuVideoPlayer({
                   {preview ? (
                     <PreviewDvrRange
                       dvr={previewDvr}
-                      keepSeconds={previewKeepSeconds}
                       className="bilirec-playback-time-range"
                     />
                   ) : (
@@ -2932,6 +2948,23 @@ export function DanmakuVideoPlayer({
               ) : null}
             </div>
           ) : null}
+        </div>
+      ) : null}
+      {preview && previewDvr.loading ? (
+        <div
+          className={cn(
+            "pointer-events-none inset-0 flex h-full w-full flex-col items-center justify-center gap-2 px-8",
+            immersiveFullscreen ? "fixed z-10000" : "absolute z-40"
+          )}
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+          aria-label={t("playbackPlayer.previewLocating")}
+        >
+          <CircleNotchIcon className="size-8 animate-spin text-white/90" weight="bold" aria-hidden />
+          <p className="text-center text-[11px] text-white/85">
+            {t("playbackPlayer.previewLocating")}
+          </p>
         </div>
       ) : null}
     </div>
