@@ -128,6 +128,9 @@ func (s *FlvStrategy) BuildPipeline(ctx context.Context, outputPath string, stat
 	if metadataBuilder != nil {
 		writerOptions = append(writerOptions, processors.WithFlvMetadata(metadataBuilder))
 	}
+	if hooks.Tail != nil {
+		writerOptions = append(writerOptions, processors.WithTail(hooks.Tail))
+	}
 	procList = append(procList,
 		processors.NewFlvHeaderWriter(videoHdr, audioHdr),
 		processors.NewBufferedStreamWriter(outputPath, writerOptions...),

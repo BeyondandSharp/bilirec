@@ -17,6 +17,7 @@ import (
 	"github.com/bilirec/bilirec/pkg/pipeline"
 	"github.com/bilirec/bilirec/pkg/pool"
 	"github.com/bilirec/bilirec/pkg/rw"
+	"github.com/bilirec/bilirec/pkg/tailwindow"
 	"github.com/bilirec/bilirec/utils"
 )
 
@@ -59,6 +60,18 @@ var ErrPendingOverflow = errors.New("待写数据超过上限且文件尚未创�
 
 type writerFatalErr struct{ err error }
 
+// trackedChunk records the ownership handoff of a pooled buffer while a tail
+// window is attached. A buffer can be released by the tail (eviction cap or
+// Close) before the writer goroutine has finished reading it; in that case the
+// actual pool Put is deferred until the writer marks the chunk done. A buffer
+// the tail evicts after the writer is done is returned immediately from the
+// tail's release callback.
+type trackedChunk struct {
+	buf      []byte
+	done     bool
+	released bool
+}
+
 type tryLocker interface {
 	sync.Locker
 	TryLock() bool
@@ -100,6 +113,22 @@ type BufferedStreamWriterProcessor struct {
 	wait            sync.WaitGroup
 	bytesWritten    atomic.Int64
 	releasedThrough int64
+	// onDiskBytes is the number of file bytes actually handed to the OS
+	// (bytesWritten - writer.Buffered()). It is updated only by
+	// syncBufferedBytes on the writer goroutine so Process can never observe a
+	// transient overestimate and evict bytes that are still buffered.
+	onDiskBytes atomic.Int64
+	// tailOffset is the stream offset (cumulative bytes appended to tail).
+	tailOffset atomic.Int64
+
+	// tail, when non-nil, owns the pooled buffers handed to the write path
+	// from the moment Process appends them (after a successful enqueue) until
+	// they are evicted as on-disk or released by Close.
+	tail *tailwindow.Window
+	// tracked coordinates tail-buffer release with the writer goroutine so a
+	// memory-cap eviction can never return a buffer still queued for writing.
+	trackMu sync.Mutex
+	tracked map[*byte]trackedChunk
 
 	onBytesWritten func(n int)
 	onFlush        func(FlushEvent)
@@ -170,6 +199,9 @@ func NewBufferedStreamWriter(path string, opts ...BufferedStreamWriterOptions) *
 	}
 	if processor.bytesPool == nil {
 		processor.bytesPool = pool.NewBucketedBytesPool(defaultChanBufferSize * 1024)
+	}
+	if processor.tail != nil {
+		processor.tail.SetRelease(processor.onTailRelease)
 	}
 	if processor.minPeriodicFlushBytes <= 0 {
 		processor.minPeriodicFlushBytes = max(processor.bufferSize/4, 64*1024)
@@ -245,15 +277,34 @@ func (w *BufferedStreamWriterProcessor) Process(ctx context.Context, log logger.
 
 	cp := w.bytesPool.GetSized(len(data))
 	copy(cp, data)
+	if w.tail != nil {
+		// Track before enqueue: the writer goroutine may finish with cp before
+		// Process gets a chance to append it to the tail window.
+		w.trackChunk(cp)
+	}
 
 	if !w.enqueue(ctx, cp) {
+		w.untrackChunk(cp)
 		w.bytesPool.Put(cp)
 		return data, ctx.Err()
+	}
+	if w.tail != nil {
+		// Append after a successful enqueue: the chunk is now owned by the
+		// tail window (evicted/released once on disk or on Close). Evict using
+		// the last published on-disk byte count, converted to a stream offset.
+		w.tail.EvictBefore(w.tail.StreamOnDisk(w.onDiskBytes.Load()))
+		off := w.tailOffset.Load()
+		w.tail.Append(off, cp)
+		w.tailOffset.Add(int64(len(cp)))
 	}
 	return data, nil
 }
 
 func (w *BufferedStreamWriterProcessor) Close() error {
+	// Close the tail window on every path (including small-segment discard and
+	// fatal errors) after the final flush/sync so preview readers can still
+	// read the last bytes from the file.
+	defer w.closeTail()
 	if w.periodicUnregister != nil {
 		w.periodicUnregister()
 		w.periodicUnregister = nil
@@ -415,7 +466,7 @@ func (w *BufferedStreamWriterProcessor) deferredFileCreation() bool {
 
 func (w *BufferedStreamWriterProcessor) handleDataChunk(data []byte) {
 	if w.fatalErr() != nil {
-		w.bytesPool.Put(data)
+		w.releaseChunk(data)
 		return
 	}
 	if w.deferredFileCreation() && w.file.Load() == nil {
@@ -495,9 +546,12 @@ func (w *BufferedStreamWriterProcessor) emitSync(d time.Duration, kind rw.FlushS
 func (w *BufferedStreamWriterProcessor) syncBufferedBytes() {
 	if w.writer == nil {
 		w.bufferedBytes.Store(0)
+		w.onDiskBytes.Store(0)
 		return
 	}
-	w.bufferedBytes.Store(int64(w.writer.Buffered()))
+	buffered := int64(w.writer.Buffered())
+	w.bufferedBytes.Store(buffered)
+	w.onDiskBytes.Store(w.bytesWritten.Load() - buffered)
 }
 
 func (w *BufferedStreamWriterProcessor) doPeriodicFlush() {
@@ -723,6 +777,17 @@ func WithBytesPool(bp pool.SizedBytesPool) BufferedStreamWriterOptions {
 	}
 }
 
+// WithTail attaches a shared tail window to the writer. When set, every chunk
+// enqueued by Process is appended to the window at its stream offset right
+// after a successful enqueue; the window then owns the pooled buffer and
+// releases it on eviction (once the bytes are on disk) or on Close. Without a
+// tail window the writer returns buffers to the pool itself as before.
+func WithTail(tail *tailwindow.Window) BufferedStreamWriterOptions {
+	return func(p *BufferedStreamWriterProcessor) {
+		p.tail = tail
+	}
+}
+
 // WithSequentialWrite enables global flush locking to serialize all flush/write
 // operations across multiple BufferedStreamWriterProcessor instances. This is useful
 // when multiple streams write to the same physical disk and you want to prevent
@@ -787,7 +852,7 @@ func (w *BufferedStreamWriterProcessor) drainAfterPanic() {
 			if !ok {
 				return
 			}
-			w.bytesPool.Put(data)
+			w.releaseChunk(data)
 		default:
 			return
 		}
@@ -819,7 +884,7 @@ func (w *BufferedStreamWriterProcessor) noteWriteFailure(chunkLen, n int, err er
 
 func (w *BufferedStreamWriterProcessor) releasePendingChunks() {
 	for _, chunk := range w.pendingChunks {
-		w.bytesPool.Put(chunk)
+		w.releaseChunk(chunk)
 	}
 	w.pendingChunks = nil
 	w.pendingBytes = 0
@@ -828,7 +893,7 @@ func (w *BufferedStreamWriterProcessor) releasePendingChunks() {
 func (w *BufferedStreamWriterProcessor) writePendingChunksToWriter() {
 	for _, chunk := range w.pendingChunks {
 		if w.fatalErr() != nil {
-			w.bytesPool.Put(chunk)
+			w.releaseChunk(chunk)
 			continue
 		}
 		w.writeOutput(chunk)
@@ -836,6 +901,125 @@ func (w *BufferedStreamWriterProcessor) writePendingChunksToWriter() {
 	w.pendingChunks = w.pendingChunks[:0]
 	w.pendingBytes = 0
 	w.syncBufferedBytes()
+}
+
+// releaseChunk returns a chunk buffer to the pool when the writer owns it
+// (no tail window attached). With a tail window, the buffer belongs to the
+// window from Append until it is evicted or the window is closed, so the
+// writer must not return it here.
+func (w *BufferedStreamWriterProcessor) releaseChunk(data []byte) {
+	if w.tail == nil {
+		w.bytesPool.Put(data)
+		return
+	}
+	w.markChunkDone(data)
+}
+
+// closeTail closes the tail window (once) and releases any retained buffers.
+func (w *BufferedStreamWriterProcessor) closeTail() {
+	if w.tail != nil {
+		w.tail.Close(w.onTailRelease)
+		w.releaseAllTracked()
+	}
+}
+
+// trackChunk registers a buffer before it is handed to the writer/queued for
+// the tail window. Must be called only when w.tail != nil.
+func (w *BufferedStreamWriterProcessor) trackChunk(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	key := &data[0]
+	w.trackMu.Lock()
+	if w.tracked == nil {
+		w.tracked = make(map[*byte]trackedChunk)
+	}
+	w.tracked[key] = trackedChunk{buf: data}
+	w.trackMu.Unlock()
+}
+
+// untrackChunk removes a buffer whose enqueue failed. The writer never saw it,
+// so the caller returns it directly to the pool after this call.
+func (w *BufferedStreamWriterProcessor) untrackChunk(data []byte) {
+	if w.tail == nil || len(data) == 0 {
+		return
+	}
+	key := &data[0]
+	w.trackMu.Lock()
+	delete(w.tracked, key)
+	w.trackMu.Unlock()
+}
+
+// markChunkDone records that the writer goroutine no longer references data.
+// If the tail already released the buffer (for example by memory-cap
+// eviction), return it to the pool now; otherwise wait for the tail to evict
+// it. Chunks never registered (defensive/test-only paths) are left to the tail.
+func (w *BufferedStreamWriterProcessor) markChunkDone(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	key := &data[0]
+	w.trackMu.Lock()
+	st, ok := w.tracked[key]
+	if !ok {
+		w.trackMu.Unlock()
+		return
+	}
+	if st.released {
+		delete(w.tracked, key)
+		w.trackMu.Unlock()
+		w.bytesPool.Put(st.buf)
+		return
+	}
+	st.done = true
+	w.tracked[key] = st
+	w.trackMu.Unlock()
+}
+
+// onTailRelease is the release callback registered on the tail window. It
+// returns the buffer to the pool once the writer is done with it, or marks it
+// released so markChunkDone returns it when the writer finishes.
+func (w *BufferedStreamWriterProcessor) onTailRelease(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	key := &data[0]
+	w.trackMu.Lock()
+	st, ok := w.tracked[key]
+	if ok {
+		if !st.done {
+			st.released = true
+			w.tracked[key] = st
+			w.trackMu.Unlock()
+			return
+		}
+		delete(w.tracked, key)
+		w.trackMu.Unlock()
+		w.bytesPool.Put(st.buf)
+		return
+	}
+	w.trackMu.Unlock()
+	w.bytesPool.Put(data)
+}
+
+// releaseAllTracked returns any buffer still tracked after the writer and tail
+// are finished (for example a buffer marked released while the writer was
+// finishing, or a defensive path that bypassed markChunkDone).
+func (w *BufferedStreamWriterProcessor) releaseAllTracked() {
+	w.trackMu.Lock()
+	if len(w.tracked) == 0 {
+		w.trackMu.Unlock()
+		return
+	}
+	bufs := make([][]byte, 0, len(w.tracked))
+	for key, st := range w.tracked {
+		bufs = append(bufs, st.buf)
+		delete(w.tracked, key)
+	}
+	w.trackMu.Unlock()
+	for _, b := range bufs {
+		w.bytesPool.Put(b)
+	}
 }
 
 func (w *BufferedStreamWriterProcessor) shouldLogCreateFileFailure() bool {

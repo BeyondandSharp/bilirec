@@ -189,6 +189,12 @@ func (s *flvMetadataState) initialize(w *BufferedStreamWriterProcessor) {
 	s.initialized = true
 	s.initializing = true
 	s.tagLen = len(tag)
+	if w.tail != nil {
+		// Publish the insertion mapping before any byte of the tag is written,
+		// so readers can map between stream offsets and file offsets as soon
+		// as the tag can appear on disk.
+		w.tail.SetInserted(13, int64(len(tag)))
+	}
 	s.tracker = newFlvTagTracker(s.builder, int64(13+len(tag)))
 	s.lastPatch = time.Now()
 	s.patchedVersion = s.builder.Version()
@@ -393,16 +399,16 @@ func (t *flvTagTracker) finishTag() {
 
 func (w *BufferedStreamWriterProcessor) writeOutput(data []byte) {
 	if w.writer == nil {
-		w.bytesPool.Put(data)
+		w.releaseChunk(data)
 		return
 	}
 	if w.flvMetadata != nil && !w.flvMetadata.initialized {
 		w.flvMetadata.bufferInitialData(w, data)
-		w.bytesPool.Put(data)
+		w.releaseChunk(data)
 		return
 	}
 	w.writePiece(data)
-	w.bytesPool.Put(data)
+	w.releaseChunk(data)
 }
 
 // writePiece writes one byte slice to the buffered writer and updates metadata
@@ -416,9 +422,12 @@ func (w *BufferedStreamWriterProcessor) writePiece(data []byte) {
 	w.noteWriteFailure(len(data), n, err)
 	if n > 0 {
 		w.addWrittenBytes(n)
-		w.syncBufferedBytes()
 		if w.flvMetadata != nil && w.flvMetadata.initialized {
 			w.flvMetadata.observe(w, data[:n], start)
 		}
+		// Publish on-disk progress only after the FLV tracker has finished
+		// reading data: once published, Process may evict and release this
+		// buffer back to the pool.
+		w.syncBufferedBytes()
 	}
 }

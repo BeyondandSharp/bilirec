@@ -14,6 +14,7 @@ import (
 	"github.com/bilirec/bilirec/pkg/flv"
 	"github.com/bilirec/bilirec/pkg/pipeline"
 	"github.com/bilirec/bilirec/pkg/pool"
+	"github.com/bilirec/bilirec/pkg/tailwindow"
 )
 
 // PipelineHooks are session-level observers applied when a segment pipeline is built.
@@ -36,6 +37,12 @@ type PipelineHooks struct {
 	// evaluated once per segment so the title reflects the segment start.
 	// May be nil in tests; the builder then falls back to source metadata only.
 	Metadata func() flvmeta.RecordingInfo
+
+	// Tail is the per-segment tail window shared with preview history. When
+	// non-nil, the buffered writer appends every stream chunk to it and lets it
+	// own the pooled buffers until they are on disk or the segment closes.
+	// Zero (nil) keeps the legacy writer-owned buffer behavior.
+	Tail *tailwindow.Window
 }
 
 // RotationState carries format-specific state across segment rotations.

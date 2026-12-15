@@ -30,6 +30,7 @@ import (
 	"github.com/bilirec/bilirec/pkg/ds"
 	"github.com/bilirec/bilirec/pkg/logger"
 	"github.com/bilirec/bilirec/pkg/pipeline"
+	"github.com/bilirec/bilirec/pkg/tailwindow"
 	"github.com/bilirec/bilirec/pkg/tx"
 	"github.com/bilirec/bilirec/utils"
 	"github.com/puzpuzpuz/xsync/v4"
@@ -321,6 +322,11 @@ func (r *Service) rotate(roomId int, ch <-chan []byte, strategy rs.RecordStrateg
 		// 弹幕录制与视频管道完全解耦：仅在此非阻塞地启动/轮换，
 		// 失败或缺失不影响录播。userStart 仅在使用者发起的首次分段为 true。
 		// 视频分段未保留时 finalize 会 Discard 对应 sidecar。
+		// Each segment gets its own tail window; preview reads bytes not yet
+		// on disk from it, and the writer releases its buffers on eviction or
+		// Close. Memory is bounded by tailwindow.DefaultMaxBytes.
+		tail := tailwindow.New(tailwindow.DefaultMaxBytes)
+		hooks.Tail = tail
 		pipe, err := strategy.BuildPipeline(ctx, outputPath, state, hooks)
 		if err != nil {
 			r.m.RecordingPipelineError(roomId, metrics.ReasonOpen)

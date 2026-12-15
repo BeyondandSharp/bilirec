@@ -27,25 +27,28 @@ func NewHlsTsStrategy(qn int) *HlsTsStrategy {
 func (s *HlsTsStrategy) FileExtension() string { return ".ts" }
 
 func (s *HlsTsStrategy) BuildPipeline(ctx context.Context, outputPath string, state *RotationState, hooks PipelineHooks) (*pipeline.Pipe[[]byte], error) {
+	writerOptions := []processors.BufferedStreamWriterOptions{
+		processors.WithBufferSize(config.ReadOnly.LiveStreamWriterBufferSize()),
+		processors.WithSkipSmallFlushThreshold(config.ReadOnly.SkipSmallFlushThreshold()),
+		processors.WithSyncPeriod(time.Duration(config.ReadOnly.LiveStreamWriterSyncPeriodSecs()) * time.Second),
+		processors.WithColdCacheReleasePeriod(time.Duration(config.ReadOnly.LiveStreamWriterColdCacheReleaseSecs()) * time.Second),
+		processors.WithFlushPeriod(time.Duration(config.ReadOnly.LiveStreamWriterFlushPeriodSecs()) * time.Second),
+		processors.WithChanBufferSize(config.ReadOnly.LiveStreamWriterChanBufferSize()),
+		processors.WithBytesPool(s.writerPool),
+		processors.WithDropFilePageCache(config.ReadOnly.DropFilePageCache()),
+		processors.WithSequentialWrite(config.ReadOnly.SequentialWrite()),
+		processors.WithOnBytesWritten(hooks.OnBytesWritten),
+		processors.WithOnFlush(hooks.OnFlush),
+		processors.WithOnSync(hooks.OnSync),
+		processors.WithOnEnqueueWait(hooks.OnEnqueueWait),
+	}
+	if hooks.Tail != nil {
+		writerOptions = append(writerOptions, processors.WithTail(hooks.Tail))
+	}
 	return pipeline.New(
 		processors.NewSegmentDedup(),
 		processors.NewTsContinuityFixer(),
-		processors.NewBufferedStreamWriter(
-			outputPath,
-			processors.WithBufferSize(config.ReadOnly.LiveStreamWriterBufferSize()),
-			processors.WithSkipSmallFlushThreshold(config.ReadOnly.SkipSmallFlushThreshold()),
-			processors.WithSyncPeriod(time.Duration(config.ReadOnly.LiveStreamWriterSyncPeriodSecs())*time.Second),
-			processors.WithColdCacheReleasePeriod(time.Duration(config.ReadOnly.LiveStreamWriterColdCacheReleaseSecs())*time.Second),
-			processors.WithFlushPeriod(time.Duration(config.ReadOnly.LiveStreamWriterFlushPeriodSecs())*time.Second),
-			processors.WithChanBufferSize(config.ReadOnly.LiveStreamWriterChanBufferSize()),
-			processors.WithBytesPool(s.writerPool),
-			processors.WithDropFilePageCache(config.ReadOnly.DropFilePageCache()),
-			processors.WithSequentialWrite(config.ReadOnly.SequentialWrite()),
-			processors.WithOnBytesWritten(hooks.OnBytesWritten),
-			processors.WithOnFlush(hooks.OnFlush),
-			processors.WithOnSync(hooks.OnSync),
-			processors.WithOnEnqueueWait(hooks.OnEnqueueWait),
-		),
+		processors.NewBufferedStreamWriter(outputPath, writerOptions...),
 	), nil
 }
 
