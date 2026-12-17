@@ -16,14 +16,14 @@ func TestBufferedStreamWriter_BytesWrittenOnWriteOnly(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "out.bin")
 
-	var written int
+	var written atomic.Int64
 	writerInfo := processors.NewBufferedStreamWriter(
 		testFile,
 		processors.WithBufferSize(64*1024),
 		processors.WithChanBufferSize(1),
 		processors.WithBytesPool(pool.NewBucketedBytesPool(16*1024)),
 		processors.WithSkipSmallFlushThreshold(0),
-		processors.WithOnBytesWritten(func(n int) { written += n }),
+		processors.WithOnBytesWritten(func(n int) { written.Add(int64(n)) }),
 	)
 	pipe := pipeline.New(writerInfo)
 
@@ -38,11 +38,11 @@ func TestBufferedStreamWriter_BytesWrittenOnWriteOnly(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
-	for written == 0 && time.Now().Before(deadline) {
+	for written.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if written != len(chunk) {
-		t.Fatalf("expected %d bytes written callback, got %d", len(chunk), written)
+	if got := written.Load(); got != int64(len(chunk)) {
+		t.Fatalf("expected %d bytes written callback, got %d", len(chunk), got)
 	}
 
 	pipe.Close()

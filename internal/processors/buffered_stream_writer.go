@@ -219,6 +219,13 @@ func NewBufferedStreamWriter(path string, opts ...BufferedStreamWriterOptions) *
 }
 
 func (w *BufferedStreamWriterProcessor) Open(ctx context.Context, log logger.Logger) error {
+	if w.flushPeriod <= 0 {
+		// Direct struct construction (tests/internal callers) may leave
+		// flushPeriod unset; a zero timer would fire immediately on the writer
+		// goroutine and race with the caller setting up the writer.
+		w.flushPeriod = defaultFlushPeriod
+	}
+
 	// When skipSmallFlushThreshold > 0, keep writes in memory until pending bytes
 	// reach the threshold (1 MB by default, 1 KB when SKIP_SMALL_FLUSH=false).
 	if w.deferredFileCreation() {
@@ -231,6 +238,7 @@ func (w *BufferedStreamWriterProcessor) Open(ctx context.Context, log logger.Log
 	w.logger = log.With("file", w.path)
 	w.dataCh = make(chan []byte, w.chanBufferSize)
 
+	var periodicSignalCh <-chan struct{}
 	if w.sequentialWrite {
 		livePeriodicRoundRobin.SetCyclePeriod(w.flushPeriod)
 		ch, unreg := livePeriodicRoundRobin.Register(func() bool {
@@ -238,10 +246,12 @@ func (w *BufferedStreamWriterProcessor) Open(ctx context.Context, log logger.Log
 		})
 		w.periodicSignalCh = ch
 		w.periodicUnregister = unreg
+		periodicSignalCh = ch
 	}
 
-	// Start the periodic writer goroutine.
-	w.wait.Go(w.writePeriodically)
+	// Start the periodic writer goroutine. It only uses the local signal
+	// channel snapshot, so Close never races with the goroutine on w's fields.
+	w.wait.Go(func() { w.writePeriodically(periodicSignalCh) })
 
 	// If periodic fsync or cold-cache release is enabled, start the I/O worker goroutine.
 	periodicMode, periodicPeriod := w.periodicIOConfig()
@@ -307,8 +317,6 @@ func (w *BufferedStreamWriterProcessor) Close() error {
 	defer w.closeTail()
 	if w.periodicUnregister != nil {
 		w.periodicUnregister()
-		w.periodicUnregister = nil
-		w.periodicSignalCh = nil
 	}
 	close(w.dataCh) // Producer closes the channel
 	if w.stopCh != nil {
@@ -417,19 +425,19 @@ func (w *BufferedStreamWriterProcessor) enqueue(ctx context.Context, cp []byte) 
 // and w.file reads, decoupling TCP receive from file I/O.
 // When dataCh is closed by Close(), it drains any remaining queued data before returning
 // so Close can perform a final flush+sync safely.
-func (w *BufferedStreamWriterProcessor) writePeriodically() {
+func (w *BufferedStreamWriterProcessor) writePeriodically(periodicSignalCh <-chan struct{}) {
 	defer w.logger.RecoverPanic("周期写入协程", func(p any) {
 		w.setFatal(fmt.Errorf("周期写入协程 panic：%v", p))
 		w.drainAfterPanic()
 	})
-	if w.sequentialWrite && w.periodicSignalCh != nil {
-		w.writePeriodicallyCoordinated()
+	if w.sequentialWrite && periodicSignalCh != nil {
+		w.writePeriodicallyCoordinated(periodicSignalCh)
 		return
 	}
 	w.writePeriodicallyWithTimer()
 }
 
-func (w *BufferedStreamWriterProcessor) writePeriodicallyCoordinated() {
+func (w *BufferedStreamWriterProcessor) writePeriodicallyCoordinated(periodicSignalCh <-chan struct{}) {
 	for {
 		select {
 		case data, ok := <-w.dataCh:
@@ -437,7 +445,7 @@ func (w *BufferedStreamWriterProcessor) writePeriodicallyCoordinated() {
 				return
 			}
 			w.handleDataChunk(data)
-		case <-w.periodicSignalCh:
+		case <-periodicSignalCh:
 			w.doPeriodicFlush()
 		}
 	}

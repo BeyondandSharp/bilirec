@@ -2,12 +2,15 @@ package processors
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bilirec/bilirec/pkg/logger"
+	"github.com/bilirec/bilirec/pkg/pipeline"
 	"github.com/bilirec/bilirec/pkg/pool"
 	"github.com/bilirec/bilirec/pkg/rw"
 )
@@ -26,12 +29,12 @@ func (p *panickingSink) Write(b []byte) (int, error) {
 
 // newPanicTestWriter mirrors newFatalTestWriter but disables deferred file
 // creation so the file and writer exist before any chunk arrives.
-func newPanicTestWriter(t *testing.T, path string) *BufferedStreamWriterProcessor {
+func newPanicTestWriter(t *testing.T, path string, chanBufferSize int) *BufferedStreamWriterProcessor {
 	t.Helper()
 	w := &BufferedStreamWriterProcessor{
 		path:           path,
 		bufferSize:     512,
-		chanBufferSize: 4,
+		chanBufferSize: chanBufferSize,
 		bytesPool:      pool.NewBucketedBytesPool(4096),
 	}
 	w.locker = &noOpLocker{}
@@ -42,7 +45,7 @@ func TestBufferedStreamWriter_PanicInWriterGoroutineBecomesFatal(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "out.flv")
 
-	w := newPanicTestWriter(t, testFile)
+	w := newPanicTestWriter(t, testFile, 4)
 	ctx := context.Background()
 	if err := w.Open(ctx, logger.Nop()); err != nil {
 		t.Fatalf("Open: %v", err)
@@ -92,15 +95,13 @@ func TestBufferedStreamWriter_PanicDrainUnblocksProducer(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "out.flv")
 
-	w := newPanicTestWriter(t, testFile)
+	// Tiny channel configured before Open: without drainAfterPanic, a producer
+	// blocked on send would deadlock forever after the writer goroutine dies.
+	w := newPanicTestWriter(t, testFile, 1)
 	ctx := context.Background()
 	if err := w.Open(ctx, logger.Nop()); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-
-	// Tiny channel: without drainAfterPanic, a producer blocked on send would
-	// deadlock forever after the writer goroutine dies.
-	w.dataCh = make(chan []byte, 1)
 
 	sink := &panickingSink{}
 	// Reuse the handle Open created — a second handle on the same path leaks
@@ -134,6 +135,59 @@ func TestBufferedStreamWriter_PanicDrainUnblocksProducer(t *testing.T) {
 
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestBufferedStreamWriter_SequentialWriteConcurrentLifecycle runs
+// Open→Process→Close concurrently across several writers sharing the periodic
+// coordinator. Close must not mutate fields (periodicSignalCh) that the writer
+// goroutine reads while draining.
+func TestBufferedStreamWriter_SequentialWriteConcurrentLifecycle(t *testing.T) {
+	tempDir := t.TempDir()
+	const (
+		workers = 4
+		rounds  = 4
+	)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*rounds)
+	for wid := 0; wid < workers; wid++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			ctx := context.Background()
+			for round := 0; round < rounds; round++ {
+				path := filepath.Join(tempDir, fmt.Sprintf("writer-%d-%d.flv", wid, round))
+				writerInfo := NewBufferedStreamWriter(
+					path,
+					WithSequentialWrite(true),
+					WithBufferSize(4096),
+					WithChanBufferSize(4),
+					WithFlushPeriod(20*time.Millisecond),
+					WithMinPeriodicFlushBytes(1),
+					WithBytesPool(pool.NewBucketedBytesPool(4096)),
+					WithSkipSmallFlushThreshold(0),
+				)
+				pipe := pipeline.New(writerInfo)
+				if err := pipe.Open(ctx); err != nil {
+					errCh <- fmt.Errorf("open %s: %w", path, err)
+					return
+				}
+				for i := 0; i < 4; i++ {
+					if _, err := pipe.Process(ctx, make([]byte, 256)); err != nil {
+						pipe.Close()
+						errCh <- fmt.Errorf("process %s: %w", path, err)
+						return
+					}
+				}
+				pipe.Close()
+			}
+		}(wid)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 

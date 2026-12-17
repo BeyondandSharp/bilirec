@@ -1,6 +1,7 @@
 package coordinator_test
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,5 +103,73 @@ func TestRoundRobin_UnregisterShrinksParticipants(t *testing.T) {
 		case <-deadline:
 			t.Fatal("expected remaining participant to keep receiving signals after unregister")
 		}
+	}
+}
+
+// TestRoundRobin_ConcurrentConfigAndRegistration hammers Register/unregister
+// and runtime period updates while the scheduler loop is starting and stopping.
+// The loop must read its configuration and stop channel without racing.
+func TestRoundRobin_ConcurrentConfigAndRegistration(t *testing.T) {
+	rr := coordinator.NewRoundRobin(2 * time.Millisecond)
+	rr.SetMinTick(100 * time.Microsecond)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Registration churn stops and restarts the loop repeatedly so the loop's
+	// startup reads and stop channel are exercised concurrently with mutations.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ch, unreg := rr.Register(nil)
+			select {
+			case <-ch:
+			default:
+			}
+			unreg()
+		}
+	}()
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			rr.SetCyclePeriod(2 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			rr.SetMinTick(100 * time.Microsecond)
+		}
+	}()
+
+	time.Sleep(500 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	// The scheduler must still deliver signals after the churn.
+	ch, unreg := rr.Register(nil)
+	defer unreg()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected a signal after concurrent registration and config churn")
 	}
 }

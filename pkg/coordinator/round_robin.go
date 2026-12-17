@@ -102,9 +102,10 @@ func (r *RoundRobin) ensureLoopLocked() {
 	if r.running {
 		return
 	}
-	r.stop = make(chan struct{})
+	stop := make(chan struct{})
+	r.stop = stop
 	r.running = true
-	go r.loop()
+	go r.loop(stop)
 }
 
 func (r *RoundRobin) tickIntervalLocked() time.Duration {
@@ -123,13 +124,19 @@ func (r *RoundRobin) isReady(p *participant) bool {
 	return p.ready == nil || p.ready()
 }
 
-func (r *RoundRobin) loop() {
-	ticker := time.NewTicker(r.tickIntervalLocked())
+func (r *RoundRobin) loop(stop <-chan struct{}) {
+	// Read the initial interval under the lock; registrations and runtime
+	// config updates mutate the participants and periods concurrently.
+	r.mu.Lock()
+	interval := r.tickIntervalLocked()
+	r.mu.Unlock()
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-r.stop:
+		case <-stop:
 			return
 		case <-ticker.C:
 			var target *participant
