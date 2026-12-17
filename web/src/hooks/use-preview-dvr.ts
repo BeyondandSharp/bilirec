@@ -5,7 +5,6 @@ import {
   PREVIEW_LIVE_MAX_LATENCY_SEC,
   previewDvrWindow,
   previewLiveHysteresis,
-  previewRewindDepthSec,
   resetPreviewPlaybackRate,
 } from "@/lib/preview-dvr"
 import { clampPreviewTarget, previewEstimatedEdgeSec } from "@/lib/preview-seek"
@@ -19,8 +18,6 @@ export type PreviewDvrState = {
   edgeSec: number
   /** Seconds behind the live edge (0 while LIVE). */
   behind: number
-  /** Decoded rewind span in the browser MSE buffer (whole seconds, capped by keepSeconds). */
-  bufferDepthSec: number
   nearLive: boolean
   /** True while resolving /info or rebuilding the media engine after an out-of-buffer seek. */
   loading: boolean
@@ -40,7 +37,6 @@ function initialSnap(): PreviewDvrSnapshot {
     startSec: 0,
     edgeSec: 0,
     behind: 0,
-    bufferDepthSec: 0,
     nearLive: false,
     loading: false,
     ready: false,
@@ -50,7 +46,6 @@ function initialSnap(): PreviewDvrSnapshot {
 export function usePreviewDvr(
   videoRef: RefObject<HTMLVideoElement | null>,
   enabled: boolean,
-  keepSeconds: number,
   session: PreviewController
 ): PreviewDvrState {
   const [snap, setSnap] = useState<PreviewDvrSnapshot>(initialSnap)
@@ -59,8 +54,6 @@ export function usePreviewDvr(
   const liveRef = useRef(true)
   const sessionRef = useRef(session)
   sessionRef.current = session
-  const keepSecondsRef = useRef(keepSeconds)
-  keepSecondsRef.current = keepSeconds
 
   const applySnap = useCallback((next: PreviewDvrSnapshot) => {
     const prev = snapRef.current
@@ -69,7 +62,6 @@ export function usePreviewDvr(
       prev.nearLive === next.nearLive &&
       prev.loading === next.loading &&
       prev.ready === next.ready &&
-      prev.bufferDepthSec === next.bufferDepthSec &&
       Math.abs(prev.positionSec - next.positionSec) < eps &&
       Math.abs(prev.edgeSec - next.edgeSec) < eps &&
       Math.abs(prev.startSec - next.startSec) < 0.01 &&
@@ -111,7 +103,6 @@ export function usePreviewDvr(
         startSec,
         edgeSec,
         behind: Math.max(0, edgeSec - positionSec),
-        bufferDepthSec: prev.bufferDepthSec,
         nearLive: false,
         loading: true,
         ready: false,
@@ -125,7 +116,6 @@ export function usePreviewDvr(
         startSec,
         edgeSec,
         behind: 0,
-        bufferDepthSec: 0,
         nearLive: false,
         loading: s.loading,
         ready: false,
@@ -136,7 +126,6 @@ export function usePreviewDvr(
     const playhead = streamStart + el.currentTime
     const clamped = clampPreviewTarget(playhead, startSec, edgeSec)
     const w = previewDvrWindow(el)
-    const depth = previewRewindDepthSec(w, keepSecondsRef.current)
 
     let nearLive: boolean
     let positionSec: number
@@ -167,7 +156,6 @@ export function usePreviewDvr(
       startSec,
       edgeSec,
       behind,
-      bufferDepthSec: Math.floor(depth),
       nearLive,
       loading: false,
       ready: true,
@@ -243,7 +231,6 @@ export function usePreviewDvr(
           startSec,
           edgeSec,
           behind: Math.max(0, edgeSec - clamped),
-          bufferDepthSec: prev.bufferDepthSec,
           nearLive: false,
           loading: prev.loading,
           ready: prev.ready,

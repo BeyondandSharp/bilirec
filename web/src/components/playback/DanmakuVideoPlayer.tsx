@@ -61,10 +61,6 @@ import {
   type PreviewEventContext,
   type PreviewFormat,
 } from "@/hooks/use-preview"
-import {
-  loadPreviewKeepSeconds,
-  savePreviewKeepSeconds,
-} from "@/lib/preview-settings"
 import { buildDanmakuHeatmapPath } from "@/lib/danmaku-heatmap"
 import {
   type OverlayCorner,
@@ -394,7 +390,6 @@ export function DanmakuVideoPlayer({
     bottomBar: 0,
   })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [previewKeepSeconds, setPreviewKeepSeconds] = useState(() => loadPreviewKeepSeconds())
   const previewDvrRef = useRef<PreviewDvrState | null>(null)
 
   const showAudioOnlyPlayback =
@@ -600,7 +595,6 @@ export function DanmakuVideoPlayer({
   const previewSession = usePreview(
     videoRef,
     preview ?? null,
-    previewKeepSeconds,
     (raw: string, ctx: PreviewEventContext) => {
       previewStreamEventSeqRef.current += 1
       const parsed = parseJsonlDanmaku(raw.endsWith("\n") ? raw : `${raw}\n`, {
@@ -640,7 +634,6 @@ export function DanmakuVideoPlayer({
   const previewDvr = usePreviewDvr(
     videoRef,
     !!preview,
-    previewKeepSeconds,
     previewSession
   )
   previewDvrRef.current = previewDvr
@@ -1964,11 +1957,6 @@ export function DanmakuVideoPlayer({
     t,
   ])
 
-  const handleApplyPreviewKeepSeconds = useCallback((seconds: number) => {
-    setPreviewKeepSeconds(seconds)
-    savePreviewKeepSeconds(seconds)
-  }, [])
-
   const handleApplySettings = useCallback((next: PlaybackSettingsValue) => {
     setRates(next.rates)
     savePlaybackRates(next.rates)
@@ -2688,14 +2676,6 @@ export function DanmakuVideoPlayer({
                           onOpenChange={setSettingsOpen}
                           value={settingsValue}
                           onApply={handleApplySettings}
-                          previewBuffer={
-                            preview
-                              ? {
-                                  keepSeconds: previewKeepSeconds,
-                                  onApplyKeepSeconds: handleApplyPreviewKeepSeconds,
-                                }
-                              : undefined
-                          }
                         />
                       </>
                     ) : null}

@@ -7,7 +7,7 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 import type { PreviewDvrState } from "@/hooks/use-preview-dvr"
-import { formatPreviewBufferDepth, formatPreviewDelay } from "@/lib/preview-dvr"
+import { formatPreviewDelay } from "@/lib/preview-dvr"
 import { cn } from "@/lib/utils"
 
 /** Delay before a keyboard-driven range change is committed (avoids a seek per key repeat). */
@@ -152,10 +152,6 @@ export function PreviewLiveStatus({ dvr }: { dvr: PreviewDvrState }) {
   }
   const label = dvr.nearLive ? t("playbackPlayer.liveNow") : formatPreviewDelay(dvr.behind)
 
-  const rewindBufferLabel = t("playbackPlayer.previewRewindBuffer", {
-    time: formatPreviewBufferDepth(dvr.bufferDepthSec),
-  })
-
   return (
     <button
       type="button"
@@ -168,16 +164,13 @@ export function PreviewLiveStatus({ dvr }: { dvr: PreviewDvrState }) {
       disabled={dvr.nearLive}
       title={
         dvr.nearLive
-          ? `${t("playbackPlayer.liveNow")} ${rewindBufferLabel}`
+          ? t("playbackPlayer.liveNow")
           : t("playbackPlayer.goLive")
       }
       onClick={() => dvr.goLive()}
     >
       {dvr.nearLive ? (
-        <span className="inline-flex flex-wrap items-baseline gap-x-1">
-          <span className="font-semibold">{t("playbackPlayer.liveNow")}</span>
-          <span className="font-normal text-white/70">{rewindBufferLabel}</span>
-        </span>
+        <span className="font-semibold">{t("playbackPlayer.liveNow")}</span>
       ) : (
         `${label} · ${t("playbackPlayer.goLive")}`
       )}

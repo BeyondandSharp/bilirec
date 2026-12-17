@@ -1,4 +1,5 @@
 import { trimPreviewMseBuffer } from "@/lib/preview-mse-trim"
+import { PREVIEW_KEEP_SECONDS_DEFAULT } from "@/lib/preview-settings"
 
 const TRIM_POLL_MS = 400
 
@@ -7,8 +8,7 @@ const TRIM_POLL_MS = 400
  * preview sliding-window trims without enabling their bulk autoCleanup.
  */
 export function installPreviewMseCapture(
-  video: HTMLVideoElement,
-  getKeepSeconds: () => number
+  video: HTMLVideoElement
 ): () => void {
   const sourceBuffers: SourceBuffer[] = []
   const proto = MediaSource.prototype
@@ -18,7 +18,7 @@ export function installPreviewMseCapture(
     const sb = original.call(this, mime)
     sourceBuffers.push(sb)
     const onUpdateEnd = () => {
-      void trimPreviewMseBuffer(video, sb, getKeepSeconds())
+      void trimPreviewMseBuffer(video, sb, PREVIEW_KEEP_SECONDS_DEFAULT)
     }
     sb.addEventListener("updateend", onUpdateEnd)
     return sb
@@ -26,7 +26,7 @@ export function installPreviewMseCapture(
 
   const trimTimer = window.setInterval(() => {
     for (const sb of sourceBuffers) {
-      void trimPreviewMseBuffer(video, sb, getKeepSeconds())
+      void trimPreviewMseBuffer(video, sb, PREVIEW_KEEP_SECONDS_DEFAULT)
     }
   }, TRIM_POLL_MS)
 

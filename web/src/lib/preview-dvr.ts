@@ -42,15 +42,6 @@ export function previewDvrWindow(el: HTMLMediaElement): { start: number; end: nu
   return { start: b.start(i), end: b.end(i) }
 }
 
-/** Decoded rewind depth in the browser MSE buffer (instant rewind, capped by keepSeconds). */
-export function previewRewindDepthSec(
-  window: { start: number; end: number } | null,
-  keepSec: number
-): number {
-  if (!window) return 0
-  return Math.min(keepSec, Math.max(0, window.end - window.start))
-}
-
 export function previewLiveHysteresis(behind: number, wasLive: boolean): boolean {
   return behind <= (wasLive ? PREVIEW_LIVE_LEAVE_SEC : PREVIEW_LIVE_ENTER_SEC)
 }
@@ -68,9 +59,4 @@ function formatPreviewClock(sec: number): string {
 
 export function formatPreviewDelay(behindSec: number): string {
   return `-${formatPreviewClock(behindSec)}`
-}
-
-/** Elapsed rewindable buffer length (0 → configured max), same style as delay. */
-export function formatPreviewBufferDepth(depthSec: number): string {
-  return formatPreviewDelay(depthSec)
 }

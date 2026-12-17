@@ -84,13 +84,12 @@ async function attachEngine(
   video: HTMLVideoElement,
   source: PreviewSource,
   streamStartSec: number,
-  getKeepSeconds: () => number,
   autoplay: boolean,
   onEngineGone: () => void
 ): Promise<() => void> {
   const url = apiClient.previewMediaUrl(source.roomId, streamStartSec)
   if (source.format === "fmp4") {
-    return attachFmp4Live(video, url, onEngineGone, getKeepSeconds, autoplay)
+    return attachFmp4Live(video, url, onEngineGone, autoplay)
   }
 
   const engineConfig = liveEngineConfig()
@@ -103,7 +102,7 @@ async function attachEngine(
     onEngineGone()
   }
 
-  const restoreMseCapture = installPreviewMseCapture(video, getKeepSeconds)
+  const restoreMseCapture = installPreviewMseCapture(video)
 
   if (source.format === "flv") {
     const { default: flvjs } = await import("flv.js")
@@ -185,7 +184,6 @@ async function attachEngine(
 export function usePreview(
   videoRef: RefObject<HTMLVideoElement | null>,
   source: PreviewSource | null,
-  keepSeconds: number,
   onEvent: (raw: string, ctx: PreviewEventContext) => void,
   onPreviewEnded?: () => void,
   onStreamReset?: () => void
@@ -196,8 +194,6 @@ export function usePreview(
   onPreviewEndedRef.current = onPreviewEnded
   const onStreamResetRef = useRef(onStreamReset)
   onStreamResetRef.current = onStreamReset
-  const keepSecondsRef = useRef(keepSeconds)
-  keepSecondsRef.current = keepSeconds
 
   const [info, setInfo] = useState<PreviewInfo | null>(null)
   const [infoUpdatedAtMs, setInfoUpdatedAtMs] = useState(0)
@@ -501,7 +497,6 @@ export function usePreview(
         el,
         src,
         startSec,
-        () => keepSecondsRef.current,
         autoplay,
         () => {
           if (aborted(token)) return
