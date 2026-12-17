@@ -655,3 +655,34 @@ D028 的历史 spool 在录制期间为每个分段多写一份临时文件（�
   分段结束。
 - 尾窗上限小于落盘滞后量时，旧字节先被淘汰、需等落盘后才能回看（读端短暂等待）。
 - 每个分段最多一个尾窗 watcher 协程，在尾窗关闭或分段结束时退出。
+
+## D030 (2026-12-17, Lead) — 修复写路径既有数据竞争；精简前端预览设置
+
+### 数据竞争（`fcc281c`）
+
+`go test -race` 在此前基线上即失败、由本次修复：
+
+- `pkg/coordinator`：`loop()` 启动时无锁调用 `tickIntervalLocked()`（读 `participants` /
+  `cyclePeriod` / `minTick`）并无锁读 `r.stop`，与 `unregister` / `SetCyclePeriod` /
+  `SetMinTick` 竞争。改为持锁计算初始间隔，停止通道捕获为局部变量传入 `loop`。
+- `internal/processors`：`Close` 把 `periodicUnregister` / `periodicSignalCh` 置 nil，而写协程
+  每轮 select 都读 `periodicSignalCh`。改为 `Open` 时把信号通道捕获为局部变量传给写协程，
+  `Close` 仍调用 unregister 但不再改写这两个字段。
+- 两处测试竞争：panic 用例改为在 `Open` 前用 `chanBufferSize` 构造；hooks 用例计数改为
+  `atomic.Int64`。
+- `Open` 对直接构造且 `flushPeriod <= 0` 的 writer 回退默认周期，避免零周期定时器在写协程
+  立即触发并与调用方注入 `w.writer` 竞争；仅影响直接构造结构体的测试，真实配置路径不变。
+
+新增两条回归测试（并发 Register/unregister/改周期与调度循环并跑；开启 `sequentialWrite`
+ 时多协程并发 `Open→Process→Close`），在旧代码上 `-race` 可复现、修复后通过。
+验证：`go build ./...`、`go vet ./...`、`go test -race ./pkg/coordinator/...
+./internal/processors/... ./internal/record_strategies/... ./internal/services/recorder/...`、
+`go test -short -count=1 ./...` 全部通过。录制落盘字节、时序与回调语义不变。
+
+### 前端（`5a87562`）
+
+按使用者确认：删除设置弹窗中的“录制预览回看缓冲（秒）”设置项，浏览器缓冲固定为默认
+60 秒（不再持久化到 localStorage）；去掉预览播放器 LIVE 标记旁的“（已缓冲 mm:ss）”提示；
+LIVE / 延迟秒数、“正在定位…”与全局配置页不变。验证：`tsc --noEmit`、`eslint` 通过，
+被删除的标识符与三语 i18n 键无残留引用。`web/dist` 未重建（未跟踪，部署构建时刷新）；
+浏览器交互仍需手工回归。
