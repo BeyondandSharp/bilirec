@@ -34,6 +34,15 @@ const (
 	defaultPreviewTailMaxBytes                           int64 = 128 << 20       // 128MiB per-segment shared tail window memory cap
 )
 
+// Playback progress memory limits (docs/PLAN-PLAYBACK-PROGRESS.md §1.1).
+const (
+	// DefaultPlaybackProgressMaxEntries is the capacity used when
+	// PLAYBACK_PROGRESS_MAX_ENTRIES is unset or invalid.
+	DefaultPlaybackProgressMaxEntries = 30
+	// MaxPlaybackProgressMaxEntries is the largest accepted capacity.
+	MaxPlaybackProgressMaxEntries = 1000
+)
+
 // for global readonly access
 type GlobalReadOnly struct {
 	config *Config
@@ -295,6 +304,25 @@ func PreviewTailMaxBytesFrom(cfg *Config) int64 {
 	return cfg.PreviewTailMaxBytes
 }
 
+func (g *GlobalReadOnly) PlaybackProgressMaxEntries() int {
+	return PlaybackProgressMaxEntriesFrom(g.config)
+}
+
+// PlaybackProgressMaxEntriesFrom resolves the playback progress memory
+// capacity from the process configuration (env fallback when no config store
+// is available). 0 disables progress memory; values outside 0–1000 fall back
+// to the default (30).
+func PlaybackProgressMaxEntriesFrom(cfg *Config) int {
+	if cfg == nil {
+		return DefaultPlaybackProgressMaxEntries
+	}
+	value := cfg.PlaybackProgressMaxEntries
+	if value < 0 || value > MaxPlaybackProgressMaxEntries {
+		return DefaultPlaybackProgressMaxEntries
+	}
+	return value
+}
+
 func (g *GlobalReadOnly) Validate() error {
 	switch g.config.BilibiliLoginMode {
 	case "startup", "controller", "anonymous":
@@ -395,6 +423,9 @@ func (g *GlobalReadOnly) Validate() error {
 	}
 	if g.config.PreviewTailMaxBytes <= 0 {
 		log.Warnf("PREVIEW_TAIL_MAX_BYTES 无效（%d），使用默认值 %d 字节", g.config.PreviewTailMaxBytes, defaultPreviewTailMaxBytes)
+	}
+	if g.config.PlaybackProgressMaxEntries < 0 || g.config.PlaybackProgressMaxEntries > MaxPlaybackProgressMaxEntries {
+		log.Warnf("PLAYBACK_PROGRESS_MAX_ENTRIES 无效（%d），使用默认值 %d", g.config.PlaybackProgressMaxEntries, DefaultPlaybackProgressMaxEntries)
 	}
 	// Reject protocol-mismatch configs between FRP backend mode and Fiber listener mode.
 	if g.config.ServerCrt != "" && g.config.ServerKey != "" && g.config.FRPEnabled && !g.config.FRPHttps {

@@ -339,7 +339,9 @@ internalStart
 - 为 SSE：`data:` 为 jsonl 互动行，心跳 25 秒；客户端断开即退订。
 - 带 `from`：连接建立后先**流式**回放侧车 JSONL 中 `ts >= from` 的行，然后转实时；**不
   rebase**（`ts` 即段内时间 `T`）；回放与实时交界由服务端按最近 512 条回放行的指纹去重
-  （实时行命中则丢弃）。侧车写缓冲（256 KB / 15 s）滞后，交界处允许极小窗口漏发。
+  （实时行命中则丢弃）。回放起点由服务端从侧车末尾按 64 KiB 块**反向定位**（不扫描整个
+  文件）；`ts` 非单调时以反向定位到的边界为准（该边界之前的行不回放）。侧车写缓冲
+  （256 KB / 15 s）滞后，交界处允许极小窗口漏发。
 - 不带 `from`：保持旧行为——连接建立时补发最近约 **60 秒**的 jsonl 互动，时间戳按连接起点
   rebase（旧前端兼容）。
 - `{"type":"segment"}` 分段事件不变，且不参与去重。
@@ -409,3 +411,36 @@ internalStart
 - 上游 `v0.4.0` 的 `SILENT_ACCESS_LOG`（fiber logger `Skip` 只在响应后跳过 <400 的访问日志）
   **未恢复**：fork 在 `63eaf4c` 移除了该键，访问日志由分来源日志承担（D018/D022）。
   `deploy/upstream.Dockerfile` 仅作为上游归档保留（含该 ENV），不参与构建。
+
+### 8.6 播放进度记忆（admin+viewer）
+
+录制文件（VOD）的播放位置记忆，服务端存储。均需 admin 或 viewer（启用认证后未登录 401、
+其他角色 403；未启用认证时开放）：
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/playback/progress?path=<rel>` | — | `200 {"path","positionSec","durationSec","updatedAtMs"}`；无记录 `404` |
+| PUT | `/playback/progress` | `{"path","positionSec","durationSec"}` | `200 {"saved":true}`；看完/关闭记忆 `200 {"saved":false}`；非法 `400` |
+| DELETE | `/playback/progress?path=<rel>` | — | `204` |
+
+- `path`：相对 `OUTPUT_DIR` 的录制文件路径（如 `12345-xxx/20261221_010203_title.flv`）；非空、
+  ≤1024 字节、不含 NUL，`path.Clean` 后不以 `/` 开头且不含 `..` 路径段。存储键为规范化后的
+  相对路径（`path.Clean`）。
+- `positionSec` / `durationSec`：有限非负数；`durationSec` 缺省 `0`（未知）。
+- 非法路径/数值、无法解析的 JSON 返回 `400`；`GET` 无记录返回 `404`；`DELETE` 幂等（无记录也
+  返回 `204`）。
+- 存储：`DATABASE_DIR/playback_progress.db`（bbolt），bucket `Progress`；value 为
+  `{"path","positionSec","durationSec","updatedAtMs"}` JSON。
+- **看完规则**：`durationSec > 0` 且
+  `positionSec >= durationSec - max(1, min(10, durationSec*0.02))` 时删除该条目，`PUT` 返回
+  `{"saved":false}`。
+- **容量**：`PLAYBACK_PROGRESS_MAX_ENTRIES`（默认 `30`，范围 `0–1000`，`0` 关闭记忆）。每次
+  进度写入时读取当前生效值（`configfile.Store.EffectiveValue`：`config.json`/`.env`/环境变量；
+  无配置存储时回退进程配置），`/config` 保存后立即生效；超过容量按 `updatedAtMs` 淘汰最旧
+  条目（刚写入的条目不参与淘汰）。
+- **`0` = 关闭记忆**：`PUT` 返回 `saved:false` 且不写入；`GET` 按无记录（`404`）处理；已存记录
+  保留（`DELETE` 仍可清理），重新启用后恢复可见。
+- **数据库不可用**：打开 `playback_progress.db` 或 bucket 失败时记录错误，服务以"关闭记忆"
+  方式继续运行（`GET` 404、`PUT` `saved:false`、`DELETE` 204），进程仍可启动、录制不受影响。
+- 实现：`internal/controllers/playback` + `internal/services/playprogress`；配置键见
+  `CONFIG-V2.md` §2、`OPERATIONS-V2.md` §4f。

@@ -21,6 +21,7 @@ META = {
 # --- storage ---
 "DATABASE_DIR": ("数据库目录", "bbolt 数据库文件所在目录。", "資料庫目錄", "bbolt 資料庫檔案所在目錄。", "Database directory", "Directory holding the bbolt database files."),
 "MIN_DISK_SPACE_BYTES": ("最小剩余磁盘空间", "剩余空间低于该字节数时停止录制。", "最小剩餘磁碟空間", "剩餘空間低於該位元組數時停止錄製。", "Minimum free disk space", "Stop recording when free space drops below this many bytes."),
+"PLAYBACK_PROGRESS_MAX_ENTRIES": ("播放进度记忆条数", "服务端保存的播放进度记录上限；0 表示关闭播放进度记忆；默认 30，范围 0–1000，保存后立即生效。", "播放進度記憶條數", "伺服器端儲存的播放進度記錄上限；0 表示關閉播放進度記憶；預設 30，範圍 0–1000，儲存後立即生效。", "Playback progress memory entries", "Maximum number of playback progress records kept on the server; 0 disables playback progress memory; default 30, range 0-1000, takes effect immediately."),
 "OUTPUT_DIR": ("输出目录", "录制文件根目录，路径模板相对此目录。", "輸出目錄", "錄製檔案根目錄，路徑模板相對於此目錄。", "Output directory", "Recording root directory; path templates are relative to it."),
 "SECRET_DIR": ("密钥目录", "JWT、Cookie 等运行密钥的存储目录。", "密鑰目錄", "JWT、Cookie 等執行階段密鑰的儲存目錄。", "Secret directory", "Storage directory for runtime secrets such as JWT and cookies."),
 # --- recording ---

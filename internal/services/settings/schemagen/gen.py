@@ -34,6 +34,10 @@ for m in re.finditer(r'LookupEnv\("([A-Z0-9_]+)"\)', src):
 
 # special keys read via helper variables / dynamic keys
 HOT_APPLY = {"WEBHOOK_URLS", "FRONTEND_URLS", "FRONTEND_URL", "LOCAL_LOGS_GROUPS"}
+# Keys that need no process restart (schema restart_required=false). The
+# playback progress service reads PLAYBACK_PROGRESS_MAX_ENTRIES from the
+# effective config on every progress write, so changes apply immediately.
+NO_RESTART = HOT_APPLY | {"PLAYBACK_PROGRESS_MAX_ENTRIES"}
 special = {
  'USERNAME': ('string',''), 'VIEWER_USERNAME': ('string',''), 'TZ': ('string','Asia/Hong_Kong'),
  'GITHUB_API_URL': ('string','https://api.github.com'),
@@ -115,6 +119,7 @@ minmax = {
  'SUBCHECK_MIN_INTERVAL_SECS': (1,86400), 'SUBCHECK_MAX_INTERVAL_SECS': (1,86400),
  'SUBCHECK_JITTER_SECS': (0,3600), 'SUBCHECK_ROOMS_PER_SHARD': (1,10000),
  'SUBCHECK_MAX_SHARDS': (1,1024),
+ 'PLAYBACK_PROGRESS_MAX_ENTRIES': (0,1000),
 }
 requires_ffmpeg = {'CONVERT_TO_MP4','NO_CONVERT_IF_INVALID','DELETE_SOURCE_AFTER_CONVERT',
  'FFMPEG_BIN','FFMPEG_CHECK_INTERVAL_SECS','FFMPEG_MAX_CONCURRENT_TASKS',
@@ -178,7 +183,7 @@ def group_of(k):
     if p in ('DOWNLOADER','DOWNLOADER_FALLBACK','STREAMLINK_BIN','EXTERNAL_START_TIMEOUT_SECS'):
         return 'downloader'
     if p.startswith('UPDATE_CHECK_') or p in ('CHECK_UPDATE','GITHUB_API_URL'): return 'update'
-    if p in ('OUTPUT_DIR','SECRET_DIR','DATABASE_DIR','MIN_DISK_SPACE_BYTES'): return 'storage'
+    if p in ('OUTPUT_DIR','SECRET_DIR','DATABASE_DIR','MIN_DISK_SPACE_BYTES','PLAYBACK_PROGRESS_MAX_ENTRIES'): return 'storage'
     if p in ('HOST','PORT','TRUSTED_PROXIES','PUBLIC_BASE_URL','FRONTEND_URL','FRONTEND_URLS',
              'SERVER_CRT','SERVER_KEY','PRODUCTION_MODE','DEBUG',
              'BILIBILI_LOGIN_MODE','TZ','USERNAME','VIEWER_USERNAME','WEBHOOK_URLS','WEBPUSH_SUBSCRIBER'):
@@ -258,7 +263,7 @@ def field_lit(key):
         kind, size_unit = 'size', 'B'
     elif key in SIZE_MIB:
         kind, size_unit = 'size', 'MiB'
-    restart = 'false' if key in features or key in HOT_APPLY else 'true'
+    restart = 'false' if key in features or key in NO_RESTART else 'true'
     requires = '"ffmpeg"' if key in requires_ffmpeg else '""'
     sensitive = key in secrets
     enum_lit = '[]string{' + ','.join('"%s"'%e for e in enum) + '}' if enum else 'nil'

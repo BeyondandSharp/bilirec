@@ -184,6 +184,11 @@ type Config struct {
 	// PreviewTailMaxBytes is the per-segment memory cap of the shared tail
 	// window (docs/OPERATIONS-V2.md §4d, docs/CONFIG-V2.md).
 	PreviewTailMaxBytes int64
+
+	// PlaybackProgressMaxEntries caps the server-side playback progress memory
+	// (docs/PLAN-PLAYBACK-PROGRESS.md §1.1, docs/INTERFACES.md §8.6); 0
+	// disables progress memory.
+	PlaybackProgressMaxEntries int
 }
 
 var log = logger.Named("config")
@@ -348,6 +353,7 @@ func provider(lc fx.Lifecycle) (*Config, error) {
 		danmakuBytesPoolSize:               int(parseSizeBytes(utils.EmptyOrElse(os.Getenv("DANMAKU_BYTES_POOL_SIZE"), "4096"), 4096)),                   // 4KB per fragment buffer
 		PreviewMediaMaxQueuedBytes:         utils.MustAtoi(utils.EmptyOrElse(os.Getenv("PREVIEW_MEDIA_MAX_QUEUED_BYTES"), "4194304")),                    // 4MB max preview /media reader lag behind write head
 		PreviewTailMaxBytes:                parseSizeBytes(utils.EmptyOrElse(os.Getenv("PREVIEW_TAIL_MAX_BYTES"), "134217728"), 134217728),               // 128MB per-segment shared tail window memory cap
+		PlaybackProgressMaxEntries:         utils.MustAtoi(utils.EmptyOrElse(os.Getenv("PLAYBACK_PROGRESS_MAX_ENTRIES"), "30")),                          // server-side playback progress memory capacity; 0 disables
 	}
 
 	// Warn once when an external downloader/repair env value was invalid and

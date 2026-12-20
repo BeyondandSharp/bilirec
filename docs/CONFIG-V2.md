@@ -44,7 +44,7 @@ deployment-only root README. Implementation contract; do not change names/shapes
 
 ## 2. Managed env keys
 
-All application-level keys (~131): every `os.Getenv` key except bootstrap/test keys, plus the 19
+All application-level keys (~132): every `os.Getenv` key except bootstrap/test keys, plus the 19
 FEATURES-V2 keys. FEATURES-V2 keys stay in `/settings`; all others in `/config`.
 
 Feature keys: `SEGMENT_MODE`, `SEGMENT_MINUTES`, `SEGMENT_SIZE_MB`, `SEGMENT_BY_TITLE`,
@@ -69,6 +69,17 @@ Feature keys: `SEGMENT_MODE`, `SEGMENT_MINUTES`, `SEGMENT_SIZE_MB`, `SEGMENT_BY_
   fork 已在 `63eaf4c` 移除该键，访问日志改由分来源日志承担（D018/D022）。
 - `record_subtitle` **不是**全局受管键：它是开录参数/房间配置（见 `FEATURES-V2.md` §3.5、
   `INTERFACES.md` §8.4），不进入 `/config` schema。
+
+播放进度记忆键（schema 已随 `internal/modules/config/config.go` 的 `os.Getenv`
+重新生成登记）：
+
+| 键 | 类型 | 默认 | 生效 | schema group | 说明 |
+|---|---|---|---|---|---|
+| `PLAYBACK_PROGRESS_MAX_ENTRIES` | number | `30` | 立即（每次进度写入读取生效值） | `storage` | 服务端播放进度记忆的容量上限（0–1000）；`0` 关闭记忆；超出容量按 `updatedAtMs` 淘汰最旧记录 |
+
+- 该键可写在 `config.json` 或环境变量（优先级不变）。播放进度服务每次写入时读取当前生效值，
+  保存后立即生效（schema `restart_required=false`）；范围外或无法解析的值回退默认 `30`。详见
+  `INTERFACES.md` §8.6、`OPERATIONS-V2.md` §4f。
 
 ## 3. Default filename template
 

@@ -72,6 +72,8 @@ FEATURES-V2 的房间覆盖始终高于以上全局链（见 §5）。`GET /conf
 - `PREVIEW_MEDIA_MAX_QUEUED_BYTES`、`PREVIEW_TAIL_MAX_BYTES`（预览读端最大落后量与共享尾窗
   内存上限）同属重启生效配置：写入后出现在
   `restart_required`，重启后生效。
+- `PLAYBACK_PROGRESS_MAX_ENTRIES`（播放进度记忆容量）：**保存后立即生效**，无需重启。播放进度
+  服务每次写入时经配置中心读取当前生效值；schema 标记 `restart_required=false`。详见 §4f。
 - `GET /settings` 的 `values` 是"全局默认值 + 全局覆盖"合并结果；房间覆盖在解析会话快照时再叠加。
 - 默认文件名模板（CONFIG-V2 §3）：`{roomid}-{uname}/{date}_{time}_{title}`，相对 `OUTPUT_DIR`，`/` 建子目录；
   显式设置为空字符串则保留旧版命名 `<uname>-<roomid>/<title>-YYYYMMDD_HHMMSS.ext`。
@@ -83,7 +85,7 @@ FEATURES-V2 的房间覆盖始终高于以上全局链（见 §5）。`GET /conf
 | 目录 | 环境变量 | 内容 |
 |---|---|---|
 | `/app/records` | `OUTPUT_DIR`（默认 `records`） | 录制文件；路径模板相对此目录 |
-| `/app/database` | `DATABASE_DIR`（默认 `database`） | bbolt 数据库（`subscribes.db` 等；旧 `settings.db` 仍保留） |
+| `/app/database` | `DATABASE_DIR`（默认 `database`） | bbolt 数据库（`subscribes.db`、`playback_progress.db` 等；旧 `settings.db` 仍保留） |
 | `/app/secrets` | `SECRET_DIR`（默认 `secrets`） | B 站登录 cookie 等运行期密钥文件 |
 | `/app/config` | `CONFIG_FILE`/`SECRETS_FILE` | `config.json` + `secrets.json` |
 
@@ -238,9 +240,10 @@ curl -fsS -b cookies.txt -X PUT -H 'Content-Type: application/json' \
   重新定位）。弱网或反代缓冲会更快触发，适当调大或修复反代。该键可在 `config.json` 或环境
   变量设置。
 - **事件**：带 `from` 时流式回放侧车 JSONL 中 `ts >= from` 的行（绝对 `ts`，不 rebase），
-  然后转实时；回放与实时交界由服务端用最近 512 条回放行指纹去重。不带 `from` 保持旧行为
-  （最近约 60 秒 catchup + rebase）。`{"type":"segment"}` 不变。侧车写缓冲（256 KB / 15 s）
-  滞后，交界处允许极小窗口漏发；更早事件不回放。
+  然后转实时；回放起点从侧车末尾按 64 KiB 块反向定位（直播边缘加入只读末尾几块，不再
+  扫描整个分段）；回放与实时交界由服务端用最近 512 条回放行指纹去重。不带 `from` 保持旧
+  行为（最近约 60 秒 catchup + rebase）。`{"type":"segment"}` 不变。侧车写缓冲
+  （256 KB / 15 s）滞后，交界处允许极小窗口漏发；更早事件不回放。
 - **已知局限**：
   - 不是持久化 DVR：历史就是当前分段的录制文件；切段后旧分段不再提供预览（新 `/media`
     409），进度条按新分段重置。
@@ -290,7 +293,37 @@ location /preview/ {
   `curl -fsS -b cookies.txt "http://127.0.0.1:8080/files/subtitle/<相对路径>.flv"`；
   无字幕时先确认该房间直播是否开启 AI 字幕、会话是否以 `record_subtitle=true` 启动。
 
+## 4f. 播放进度记忆（服务端）
 
+记录录制文件（VOD）的播放位置，供前端再次打开时自动续播并提示（`docs/INTERFACES.md` §8.6）。
+预览（直播回看）不记忆进度。
+
+- **存储位置**：`DATABASE_DIR/playback_progress.db`（容器内 `/app/database/playback_progress.db`），
+  bbolt，bucket `Progress`；key 为规范化后的相对路径，value 为
+  `{"path","positionSec","durationSec","updatedAtMs"}`。随 `database` 卷持久化/备份。
+  数据库文件损坏/无法打开或 bucket 打开失败时只记录错误，服务以"关闭记忆"方式继续运行
+  （录制与进程启动不受影响）。
+- **接口**（均需 admin 或 viewer；启用认证后未登录 401、其他角色 403）：
+  - `GET /playback/progress?path=<rel>`：有记录 200 返回记录 JSON，无记录 404，路径非法 400；
+  - `PUT /playback/progress`：body `{"path","positionSec","durationSec"}`，保存成功
+    `200 {"saved":true}`；看完或关闭记忆 `200 {"saved":false}`；非法路径/数值/JSON 400；
+  - `DELETE /playback/progress?path=<rel>`：删除记录，幂等 204。
+- **路径校验**：相对 `OUTPUT_DIR` 的路径，非空、≤1024 字节、无 NUL，`path.Clean` 后不以 `/`
+  开头且不含 `..` 路径段；`positionSec`/`durationSec` 为有限非负数（`durationSec` 缺省 0 = 未知）。
+- **容量**：`PLAYBACK_PROGRESS_MAX_ENTRIES`（默认 `30`，范围 `0–1000`）。每次写入时读取当前
+  生效值（`config.json`/`.env`/环境变量），保存后立即生效；超过容量按 `updatedAtMs` 淘汰最旧
+  条目（刚写入的条目不淘汰）。范围外/无法解析的值回退默认 `30`。
+- **看完规则**：`durationSec > 0` 且
+  `positionSec >= durationSec - max(1, min(10, durationSec*0.02))`（即结尾前最多 10 秒或时长
+  2%，至少 1 秒）时视作看完，删除该条目并返回 `saved:false`。
+- **关闭记忆**：把 `PLAYBACK_PROGRESS_MAX_ENTRIES` 设为 `0`（`PUT /config`
+  `{"values":{"PLAYBACK_PROGRESS_MAX_ENTRIES":"0"}}` 或环境变量/`config.json`）。关闭期间
+  `PUT` 返回 `saved:false` 且不写入，`GET` 返回 404；已存记录保留、`DELETE` 仍可清理，重新
+  启用后恢复可见。设为 `N>0` 时不会立刻裁剪已有记录，下一次写入时按 `updatedAtMs` 淘汰到 N 条。
+- 手工验证：播放某文件至中途 → 刷新/重开自动续播并提示（前端）；播到结尾后重开从头开始；
+  容量设为 `3` 后再记录 4 个文件，最旧记录被淘汰；设为 `0` 后不再保存、`GET` 404。
+- 实现：`internal/services/playprogress` + `internal/controllers/playback`；前端契约见
+  `docs/PLAN-PLAYBACK-PROGRESS.md` §1.2。
 
 ## 5. FEATURES-V2 设置与房间覆盖
 
@@ -408,6 +441,8 @@ docker inspect --format '{{.State.Health.Status}}' bilirec
 - 预览相关键（均重启生效，见 §4d）：`PREVIEW_MEDIA_MAX_QUEUED_BYTES`（默认 `4194304`
   字节，每个预览 `/media` 读取连接追到写头后的最大落后量）、`PREVIEW_TAIL_MAX_BYTES`
   （默认 `134217728` 字节，每个录制分段共享尾窗的内存上限，≤0 回退默认）。
+- 播放进度记忆键（立即生效，见 §4f）：`PLAYBACK_PROGRESS_MAX_ENTRIES`（默认 `30`，范围
+  `0–1000`，`0` 关闭记忆；存于 `DATABASE_DIR/playback_progress.db`）。
 - 访问日志没有 `SILENT_ACCESS_LOG` 开关：上游 `v0.4.0` 的 Skip 时机修复未恢复（fork 在
   `63eaf4c` 移除该键），访问日志按来源拆分写入（见 §4b、D018/D022）。
 - 字幕相关：`record_subtitle` 不是环境变量/全局键，按次或按房间配置（见 §4e）。
@@ -451,6 +486,10 @@ docker inspect --format '{{.State.Health.Status}}' bilirec
 | `/files/subtitle/...` 返回 404 | 同目录同名 `.vtt` 不存在：确认房间开启 AI 字幕、本次以 `record_subtitle=true` 启动，或该分段没有有效字幕 cue（无 cue 不落盘）。 |
 | 字幕不生成 | 默认关闭；手动开录需带 `record_subtitle=true`，自动开录需房间配置 `record_subtitle=true`；纯音频不提取。外部下载器/FLV 修复路径的 SEI 保留尚未实机验证，建议原生下载器（见 §4e）。 |
 | 成功请求仍写入 access 日志 | fork 没有 `SILENT_ACCESS_LOG`（上游 Skip 修复未恢复，见 D022）；访问日志按来源写到 `access/current.log`，可用 `LOCAL_LOGS_GROUPS` 控制类别（见 §4b）。 |
+| 重开视频没有自动续播 | 确认是 VOD（非预览）、路径为相对 `OUTPUT_DIR` 的同一路径、`GET /playback/progress?path=` 返回 200；`PLAYBACK_PROGRESS_MAX_ENTRIES=0` 时 `GET` 404、`PUT` 返回 `saved:false`（关闭记忆，见 §4f）。 |
+| `PUT /playback/progress` 返回 400 | `path` 为空/绝对路径/含 `..`/含 NUL/超过 1024 字节，或 `positionSec`/`durationSec` 为负数/非有限数/非数字，或 JSON 无法解析。 |
+| 播放进度 404/无法写入但录制正常 | 检查启动日志是否有“播放进度记忆：打开数据库/bucket ... 失败，已关闭播放进度记忆”；数据库不可用时服务自动降级为关闭记忆，修复 `DATABASE_DIR` 权限或损坏文件后重启。 |
+| 播放进度记录数超过设定容量 | 容量在每次写入时生效；调小后已有记录在下一次进度写入时按 `updatedAtMs` 淘汰到新上限（见 §4f）。 |
 
 ## 11. 验证与已知限制
 

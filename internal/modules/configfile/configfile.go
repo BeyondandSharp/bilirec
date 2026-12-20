@@ -36,6 +36,8 @@ var HotApplyKeys = []string{
 	"FRONTEND_URLS",
 	"FRONTEND_URL",
 	"LOCAL_LOGS_GROUPS",
+	// Read from the effective config on every progress write (playprogress).
+	"PLAYBACK_PROGRESS_MAX_ENTRIES",
 }
 
 // FeatureKeys are the FEATURES-V2 keys owned by /settings.

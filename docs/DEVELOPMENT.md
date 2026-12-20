@@ -32,6 +32,10 @@
   fanout 只异步投喂关键帧索引；历史读录制文件、滞后段读共享尾窗；
   `/preview/rooms/{id}/info` 时间轴、
   `/media?from=` 关键帧起播与三格式归零、`/events?from=` 侧车回放与交界去重）；
+- `internal/services/playprogress` + `internal/controllers/playback`：服务端播放进度记忆
+  （`DATABASE_DIR/playback_progress.db`，bucket `Progress`；容量每次写入时读取
+  `PLAYBACK_PROGRESS_MAX_ENTRIES` 并按 `updatedAtMs` 淘汰；看完规则删除；数据库不可用时
+  降级为关闭记忆）；
 - `internal/services/subtitle`：AI 字幕 SEI 扫描与同名 `.vtt` sidecar（`record_subtitle`）；
 - `pkg/sei`：H.264/H.265 SEI（AVCC/Annex-B、RBSP）解析；
 - `pkg/ds/chunk_queue.go`：按字节计量的有界 FIFO（预览出站队列、字幕扫描队列）；
@@ -106,7 +110,9 @@ internalStart
 - API：`/settings`（特性）、`/config` + `/config/secrets`（统一配置中心）、`/room/{id}/config`（含
   `record_subtitle`）、`/convert/providers`（转码能力探测）、`/preview/rooms/{id}/info|media|events`
   （管理员预览与历史回看；`/info` 暴露 `startSec`/`edgeSec`/`originSec`/`segmentStart`，
-  `/media?from=`、`/events?from=` 使用段内时间 `T`）、`/files/subtitle/{path}`（VTT sidecar）。
+  `/media?from=`、`/events?from=` 使用段内时间 `T`）、`/files/subtitle/{path}`（VTT sidecar）、
+  `/playback/progress`（GET/PUT/DELETE，播放进度记忆，admin+viewer；存储于
+  `DATABASE_DIR/playback_progress.db`，见 `INTERFACES.md` §8.6、`OPERATIONS-V2.md` §4f）。
 - 前端：`web/` 是上游 bilirec-web 的 vendored 副本（当前 pin `6ad96b0`），已加入下载器选择/录制
   流水线徽章、FEATURES-V2 设置页、统一设置 UI（系统配置/敏感配置）、三语言与标题、转码能力隐藏、
   仓库链接；合并进来的上游能力见 `UPSTREAM.md`。
