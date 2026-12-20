@@ -137,10 +137,13 @@ func sidecarPath(videoPath string) string {
 	return strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + ".jsonl"
 }
 
-// streamSidecarFrom reads path line by line (never loading the whole file) and
-// yields complete non-empty jsonl lines with ts >= from. Incomplete trailing
-// lines and lines without a ts (e.g. meta) are skipped. A missing file yields
-// nothing and is not an error.
+// sidecarScanChunkSize is the block size used for the backwards start-location
+// scan and for forward streaming of the jsonl sidecar.
+const sidecarScanChunkSize = 64 * 1024
+
+// streamSidecarFrom opens path's jsonl sidecar and replays its complete
+// non-empty lines with ts >= from. A missing file yields nothing and is not an
+// error.
 func streamSidecarFrom(path string, from float64, yield func([]byte) error) error {
 	if path == "" {
 		return nil
@@ -153,7 +156,130 @@ func streamSidecarFrom(path string, from float64, yield func([]byte) error) erro
 		return err
 	}
 	defer f.Close()
-	br := bufio.NewReaderSize(f, 64*1024)
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	return streamSidecarFromReader(f, info.Size(), from, yield)
+}
+
+// streamSidecarFromReader yields complete non-empty jsonl lines with ts >= from
+// from the sidecar held by r (size bytes), in file order. Unlike a scan from
+// the file start, it first reads 64 KiB blocks backwards from the end to locate
+// the rightmost complete line with ts < from, and only then streams forward
+// from just after that line. When joined near the live edge this reads a few
+// blocks instead of the whole segment.
+//
+// Skipped: bytes after the last '\n' (an incomplete trailing line), lines with
+// ts < from, and lines without a ts (e.g. meta). A line fragment split by a
+// block boundary is carried into the previous block so no line is dropped or
+// emitted twice. Returning an error from yield stops immediately.
+//
+// The backwards scan assumes ts values are non-decreasing. If they are not
+// monotonic, the reverse-located boundary wins: lines before the rightmost
+// ts < from line are not replayed even when their ts >= from, while lines after
+// that boundary are still filtered by ts >= from in the forward pass.
+func streamSidecarFromReader(r io.ReaderAt, size int64, from float64, yield func([]byte) error) error {
+	if size <= 0 {
+		return nil
+	}
+	start, err := findSidecarStart(r, size, from)
+	if err != nil {
+		return err
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start >= size {
+		return nil
+	}
+	return streamSidecarRange(r, start, size, from, yield)
+}
+
+// findSidecarStart returns the byte offset just after the rightmost complete
+// line whose ts < from, or 0 when no such line exists. Blocks are read
+// backwards from the end; complete lines within a block are examined right to
+// left and a leading partial line is carried over into the next (earlier)
+// block. The incomplete trailing line after the last '\n' is discarded.
+func findSidecarStart(r io.ReaderAt, size int64, from float64) (int64, error) {
+	pos := size
+	var buf []byte
+	skipTail := true // drop the incomplete trailing line (bytes after the last '\n')
+	for pos > 0 {
+		chunkStart := pos - sidecarScanChunkSize
+		if chunkStart < 0 {
+			chunkStart = 0
+		}
+		chunk := make([]byte, pos-chunkStart)
+		n, err := r.ReadAt(chunk, chunkStart)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		chunk = chunk[:n]
+		pos = chunkStart
+		// Prepend the freshly read block to the leading fragment carried over
+		// from the block to its right; buf now covers [chunkStart, ...).
+		buf = append(chunk, buf...)
+
+		if skipTail {
+			idx := bytes.LastIndexByte(buf, '\n')
+			if idx < 0 {
+				// Everything read so far belongs to the incomplete trailing line.
+				buf = buf[:0]
+				continue
+			}
+			buf = buf[:idx+1]
+			skipTail = false
+		}
+
+		// buf ends with '\n'. Walk complete lines right to left; a leading line
+		// fragment that starts before chunkStart is carried to the next block.
+		for searchEnd := len(buf) - 1; searchEnd >= 0; {
+			prev := bytes.LastIndexByte(buf[:searchEnd], '\n')
+			if prev < 0 {
+				if chunkStart == 0 {
+					if sidecarLineBefore(buf[:searchEnd+1], from) {
+						return int64(searchEnd + 1), nil
+					}
+				}
+				buf = buf[:searchEnd+1]
+				break
+			}
+			if sidecarLineBefore(buf[prev+1:searchEnd+1], from) {
+				return chunkStart + int64(searchEnd+1), nil
+			}
+			searchEnd = prev
+		}
+		if chunkStart == 0 {
+			break
+		}
+	}
+	return 0, nil
+}
+
+// sidecarLineBefore reports whether line is a valid jsonl row with ts < from.
+// Empty lines, malformed json and rows without a ts never count.
+func sidecarLineBefore(line []byte, from float64) bool {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var row struct {
+		Ts *float64 `json:"ts"`
+	}
+	if err := json.Unmarshal(trimmed, &row); err != nil || row.Ts == nil {
+		return false
+	}
+	return *row.Ts < from
+}
+
+// streamSidecarRange streams complete lines from offset start up to size,
+// yielding those with ts >= from. Trailing bytes without a '\n' are ignored.
+func streamSidecarRange(r io.ReaderAt, start, size int64, from float64, yield func([]byte) error) error {
+	if start >= size {
+		return nil
+	}
+	br := bufio.NewReaderSize(io.NewSectionReader(r, start, size-start), sidecarScanChunkSize)
 	for {
 		line, readErr := br.ReadBytes('\n')
 		if len(line) > 0 && line[len(line)-1] == '\n' {

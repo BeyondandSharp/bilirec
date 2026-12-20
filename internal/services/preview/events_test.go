@@ -2,7 +2,10 @@ package preview
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,4 +202,282 @@ func TestSubscribeNoFromKeepsLegacyBehavior(t *testing.T) {
 		t.Fatalf("legacy rebase failed: %s", got)
 	}
 	pipe.Close()
+}
+
+// countingReaderAt wraps an io.ReaderAt and records how many bytes and calls
+// were served, so tests can assert the reverse scan reads bounded blocks.
+type countingReaderAt struct {
+	r         io.ReaderAt
+	bytesRead int64
+	reads     int
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.bytesRead += int64(n)
+	c.reads++
+	return n, err
+}
+
+// collectReplay runs streamSidecarFromReader over data and returns the yielded
+// trimmed lines together with the counting reader's stats.
+func collectReplay(t *testing.T, data []byte, from float64) ([]string, *countingReaderAt) {
+	t.Helper()
+	cr := &countingReaderAt{r: bytes.NewReader(data)}
+	var out []string
+	err := streamSidecarFromReader(cr, int64(len(data)), from, func(line []byte) error {
+		out = append(out, string(line))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("streamSidecarFromReader(from=%v): %v", from, err)
+	}
+	return out, cr
+}
+
+// referenceReplay implements the old full-scan semantics: read from the start,
+// keep complete non-empty lines whose ts >= from.
+func referenceReplay(data []byte, from float64) []string {
+	var out []string
+	rest := data
+	for {
+		i := bytes.IndexByte(rest, '\n')
+		if i < 0 {
+			break // incomplete trailing line is ignored
+		}
+		line := bytes.TrimSpace(rest[:i])
+		rest = rest[i+1:]
+		if len(line) == 0 {
+			continue
+		}
+		var row struct {
+			Ts *float64 `json:"ts"`
+		}
+		if err := json.Unmarshal(line, &row); err == nil && row.Ts != nil && *row.Ts >= from {
+			out = append(out, string(line))
+		}
+	}
+	return out
+}
+
+func assertLinesEqual(t *testing.T, got, want []string, ctx string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: got %d lines, want %d\ngot=%q\nwant=%q", ctx, len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s: line %d = %q, want %q", ctx, i, got[i], want[i])
+		}
+	}
+}
+
+// makeLargeSidecar builds lines rows with strictly increasing ts (1-based) and
+// returns the body plus the longest line length.
+func makeLargeSidecar(lines int) ([]byte, int) {
+	var b strings.Builder
+	maxLine := 0
+	for i := 0; i < lines; i++ {
+		line := fmt.Sprintf(`{"type":"danmaku","ts":%d,"text":"msg-%d"}`, i+1, i)
+		if len(line) > maxLine {
+			maxLine = len(line)
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return []byte(b.String()), maxLine
+}
+
+func TestReverseScanReadsBoundedBytesNearEnd(t *testing.T) {
+	const totalLines = 20000
+	data, maxLine := makeLargeSidecar(totalLines)
+	from := float64(totalLines - 29) // ts is 1-based: 30 trailing lines qualify
+	got, cr := collectReplay(t, data, from)
+	want := referenceReplay(data, from)
+	assertLinesEqual(t, got, want, "near-end replay")
+	if len(got) != 30 {
+		t.Fatalf("near-end replay got %d lines, want 30", len(got))
+	}
+	limit := int64(4*sidecarScanChunkSize) + int64(maxLine)
+	if cr.bytesRead > limit {
+		t.Fatalf("near-end replay read %d bytes in %d reads, want <= %d (4 blocks + one line)",
+			cr.bytesRead, cr.reads, limit)
+	}
+}
+
+func TestReverseScanMatchesFullScan(t *testing.T) {
+	data, _ := makeLargeSidecar(20000)
+	cases := []struct {
+		name string
+		from float64
+	}{
+		{"file-head-zero", 0},
+		{"file-head-negative", -123.5},
+		{"file-head-first-ts", 1},
+		{"just-after-first-ts", 2},
+		{"file-middle-fraction", 10000.5},
+		{"file-middle", 10000},
+		{"near-end", 19971},
+		{"last-ts", 20000},
+		{"just-past-end", 20001},
+		{"far-past-end", 1e9},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := collectReplay(t, data, tc.from)
+			want := referenceReplay(data, tc.from)
+			assertLinesEqual(t, got, want, tc.name)
+		})
+	}
+}
+
+func TestReverseScanBlockBoundariesSplitLines(t *testing.T) {
+	// Lines are ~750 bytes of multibyte text so several 64 KiB block
+	// boundaries fall in the middle of a line (and possibly mid-rune).
+	var b strings.Builder
+	const totalLines = 320
+	text := strings.Repeat("弹幕测试", 60)
+	var ends []int
+	offset := 0
+	for i := 0; i < totalLines; i++ {
+		line := fmt.Sprintf(`{"type":"danmaku","ts":%d,"text":"%s"}`, i+1, text)
+		b.WriteString(line)
+		b.WriteByte('\n')
+		offset += len(line) + 1
+		ends = append(ends, offset)
+	}
+	data := []byte(b.String())
+
+	// Sanity: multiple block boundaries must land inside a line.
+	crossing := 0
+	start := 0
+	for _, end := range ends {
+		for boundary := sidecarScanChunkSize; boundary < len(data); boundary += sidecarScanChunkSize {
+			if start < boundary && boundary < end {
+				crossing++
+			}
+		}
+		start = end
+	}
+	if crossing < 2 {
+		t.Fatalf("test data has only %d block-boundary line crossings, want >= 2", crossing)
+	}
+
+	for _, from := range []float64{-1, 0, 1, 50, 100, 102, 150, 200, 250, 319, 320, 321, 1e9} {
+		got, _ := collectReplay(t, data, from)
+		want := referenceReplay(data, from)
+		assertLinesEqual(t, got, want, fmt.Sprintf("from=%v", from))
+	}
+}
+
+func TestReverseScanEdgeCases(t *testing.T) {
+	t.Run("empty-reader", func(t *testing.T) {
+		got, cr := collectReplay(t, nil, 0)
+		assertLinesEqual(t, got, nil, "empty reader")
+		if cr.bytesRead != 0 {
+			t.Fatalf("empty reader read %d bytes", cr.bytesRead)
+		}
+	})
+
+	t.Run("empty-file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty.jsonl")
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		if err := streamSidecarFrom(path, 0, func([]byte) error { called = true; return nil }); err != nil {
+			t.Fatalf("empty file: %v", err)
+		}
+		if called {
+			t.Fatal("empty file yielded a line")
+		}
+	})
+
+	t.Run("only-incomplete-tail", func(t *testing.T) {
+		data := []byte(`{"type":"danmaku","ts":5,"text":"cut"`)
+		for _, from := range []float64{0, 5, 10} {
+			got, _ := collectReplay(t, data, from)
+			assertLinesEqual(t, got, nil, fmt.Sprintf("incomplete tail from=%v", from))
+		}
+	})
+
+	t.Run("incomplete-tail-spanning-blocks", func(t *testing.T) {
+		data := []byte(`{"type":"danmaku","ts":1,"text":"ok"}` + "\n" + strings.Repeat("x", 2*sidecarScanChunkSize+17))
+		for _, from := range []float64{0, 1, 2} {
+			got, _ := collectReplay(t, data, from)
+			want := referenceReplay(data, from)
+			assertLinesEqual(t, got, want, fmt.Sprintf("multi-block incomplete tail from=%v", from))
+		}
+	})
+
+	t.Run("complete-line-spanning-blocks", func(t *testing.T) {
+		huge := `{"type":"danmaku","ts":2,"text":"` + strings.Repeat("长文本", 2*sidecarScanChunkSize/9) + `"}`
+		body := "" +
+			`{"type":"danmaku","ts":1,"text":"before"}` + "\n" +
+			huge + "\n" +
+			`{"type":"danmaku","ts":3,"text":"after"}` + "\n"
+		data := []byte(body)
+		for _, from := range []float64{-1, 0, 1, 2, 3, 4, 1e9} {
+			got, _ := collectReplay(t, data, from)
+			want := referenceReplay(data, from)
+			assertLinesEqual(t, got, want, fmt.Sprintf("multi-block complete line from=%v", from))
+		}
+	})
+
+	t.Run("no-ts-and-malformed-lines", func(t *testing.T) {
+		data := []byte("" +
+			`{"type":"meta","name":"x"}` + "\n" +
+			`{"gift":true}` + "\n" +
+			`not-json` + "\n" +
+			"\n" +
+			`{"type":"danmaku","ts":5,"text":"keep"}` + "\n" +
+			`{"type":"meta","after":true}` + "\n")
+		got, _ := collectReplay(t, data, 0)
+		assertLinesEqual(t, got, []string{`{"type":"danmaku","ts":5,"text":"keep"}`}, "no-ts from=0")
+		got, _ = collectReplay(t, data, 6)
+		assertLinesEqual(t, got, nil, "no-ts from=6")
+	})
+
+	t.Run("missing-file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing.jsonl")
+		called := false
+		if err := streamSidecarFrom(path, 0, func([]byte) error { called = true; return nil }); err != nil {
+			t.Fatalf("missing file must not error: %v", err)
+		}
+		if called {
+			t.Fatal("missing file yielded a line")
+		}
+	})
+}
+
+func TestReverseScanYieldAbortStopsImmediately(t *testing.T) {
+	data, _ := makeLargeSidecar(200)
+	stop := errors.New("stop")
+	for _, from := range []float64{0, 150} {
+		cr := &countingReaderAt{r: bytes.NewReader(data)}
+		yielded := 0
+		err := streamSidecarFromReader(cr, int64(len(data)), from, func(line []byte) error {
+			yielded++
+			return stop
+		})
+		if !errors.Is(err, stop) {
+			t.Fatalf("from=%v err=%v, want stop", from, err)
+		}
+		if yielded != 1 {
+			t.Fatalf("from=%v yielded %d lines after abort, want 1", from, yielded)
+		}
+	}
+}
+
+func TestReverseScanNonMonotonicUsesReverseBoundary(t *testing.T) {
+	// ts is not monotonic; the reverse-located boundary (after the rightmost
+	// ts < from line) governs, so earlier ts >= from lines are not replayed.
+	body := "" +
+		`{"type":"x","ts":10}` + "\n" +
+		`{"type":"x","ts":1}` + "\n" +
+		`{"type":"x","ts":20}` + "\n" +
+		`{"type":"x","ts":2}` + "\n" +
+		`{"type":"x","ts":30}` + "\n"
+	got, _ := collectReplay(t, []byte(body), 5)
+	assertLinesEqual(t, got, []string{`{"type":"x","ts":30}`}, "non-monotonic from=5")
 }
