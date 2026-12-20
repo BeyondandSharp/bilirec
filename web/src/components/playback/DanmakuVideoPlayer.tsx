@@ -154,6 +154,21 @@ import {
 import { cn } from "@/lib/utils"
 import { probeFlvDurationMs } from "@/lib/flv-duration"
 import { injectFlvKeyframeIndex } from "@/lib/flv-index"
+import {
+  PLAYBACK_PROGRESS_MIN_RESUME_SEC,
+  PLAYBACK_PROGRESS_SAVE_INTERVAL_MS,
+  deletePlaybackProgress,
+  fetchPlaybackProgress,
+  formatPlaybackClock,
+  isPlaybackProgressFinished,
+  isResumablePlaybackPosition,
+  savePlaybackProgress,
+  type PlaybackProgressRecord,
+} from "@/lib/playback-progress"
+import {
+  consumePreviewProgrammaticSeek,
+  isPreviewProgrammaticSeek,
+} from "@/lib/preview-chase"
 import { toast } from "sonner"
 import type { DanmakuListItem } from "n-danmaku"
 import { getCurrentLanguage } from "@/i18n"
@@ -260,6 +275,8 @@ export function DanmakuVideoPlayer({
   className,
 }: DanmakuVideoPlayerProps) {
   const { t } = useTranslation()
+  const tRef = useRef(t)
+  tRef.current = t
   const audioOnlyFileByName = fileName.toLowerCase().endsWith(".m4a")
   const previewAudioOnly = !!preview?.audioOnly
   // Keep media-chrome tooltips in sync with app i18n (zh-CN / zh-TW)
@@ -395,6 +412,8 @@ export function DanmakuVideoPlayer({
   const showAudioOnlyPlayback =
     audioOnlyFileByName || previewAudioOnly || audioOnlyPlayback
   const isFlvPlayback = /\.flv$/i.test(videoPath)
+  // Playback progress memory applies to recordings only (never to live previews).
+  const isVodPlayback = !preview && !!playbackUrl
   const hoverPreviewEnabled = !preview && !showAudioOnlyPlayback && !isFlvPlayback && videoMetadataReady
   const { loading: hoverPreviewLoading, hasFrame: hoverPreviewHasFrame } = usePlaybackHoverPreview({
     hostRef: controlsHostRef,
@@ -1406,12 +1425,19 @@ export function DanmakuVideoPlayer({
       setPlaybackRate(video.playbackRate)
     }
     const onSeeking = () => {
+      // Preview chase / initial attach alignment seeks keep on-screen danmaku and
+      // overlay cursors intact (docs/PLAN-PLAYBACK-PROGRESS.md §2).
+      if (isPreviewProgrammaticSeek(video)) return
       danmakuSeekingRef.current = true
       lastDanmakuTickMsRef.current = null
       if (danmakuRef.current) clearDanmakuOverlapQueue(danmakuRef.current)
       danmakuRef.current?.clear()
     }
     const onSeeked = () => {
+      // Programmatic preview seek: skip seekEpoch++ / lastTickRange reset so the
+      // overlays and danmaku pipeline are not replayed from scratch. The marker
+      // is consumed here so a following user seek is handled normally.
+      if (consumePreviewProgrammaticSeek(video)) return
       danmakuSeekingRef.current = false
       // Bump seekEpoch only after currentTime is the post-seek value so overlays can replay
       setSeekEpoch((n) => n + 1)
@@ -1486,6 +1512,139 @@ export function DanmakuVideoPlayer({
     videoMetadataReady,
     preview,
   ])
+
+  // VOD playback progress memory (docs/PLAN-PLAYBACK-PROGRESS.md §1.2): query on
+  // open, resume after loadedmetadata with a toast, save throttled while playing
+  // plus on pause and unmount (keepalive), delete on ended or when back at < 5s.
+  // Requests are best-effort; live previews never remember progress.
+  useEffect(() => {
+    if (!isVodPlayback) return
+    const video = videoRef.current
+    if (!video) return
+    const path = videoPath
+    let disposed = false
+    let recordLoaded = false
+    let record: PlaybackProgressRecord | null = null
+    let resumeHandled = false
+    let hasServerRecord = false
+    let startedPlaying = false
+    let lastSaveAtMs = 0
+
+    const currentDurationSec = () => {
+      const duration = video.duration
+      return Number.isFinite(duration) && duration > 0 ? duration : 0
+    }
+
+    const deleteRecord = (keepalive = false, force = false) => {
+      if (!force && !hasServerRecord) return
+      hasServerRecord = false
+      void deletePlaybackProgress(path, { keepalive })
+    }
+
+    const persist = (options?: { keepalive?: boolean }) => {
+      // A presigned-URL renewal briefly resets <video>; loadstart/pause around it
+      // must not overwrite or clear the saved position with a transient 0.
+      if (restoreAfterSrcChangeRef.current) return
+      if (video.readyState < HTMLMediaElement.HAVE_METADATA) return
+      if (video.ended) return
+      const positionSec = video.currentTime
+      if (!Number.isFinite(positionSec)) return
+      const durationSec = currentDurationSec()
+      const keepalive = options?.keepalive === true
+      if (positionSec < PLAYBACK_PROGRESS_MIN_RESUME_SEC) {
+        // A pending resume record must not be cleared before metadata/resume
+        // settles: closing right after opening keeps the saved position.
+        if (!resumeHandled && !startedPlaying) return
+        // Watching (or seeking) from the beginning clears any saved position.
+        lastSaveAtMs = Date.now()
+        deleteRecord(keepalive, startedPlaying)
+        return
+      }
+      lastSaveAtMs = Date.now()
+      if (isPlaybackProgressFinished(positionSec, durationSec)) {
+        // Same "finished" rule as the server: the record is removed.
+        deleteRecord(keepalive, true)
+        return
+      }
+      hasServerRecord = true
+      void savePlaybackProgress(
+        { path, positionSec, durationSec },
+        { keepalive }
+      )
+    }
+
+    const applyResume = () => {
+      if (disposed || resumeHandled || !recordLoaded) return
+      if (video.readyState < HTMLMediaElement.HAVE_METADATA) return
+      resumeHandled = true
+      const saved = record
+      if (!saved) return
+      const durationSec = currentDurationSec() || saved.durationSec
+      if (!isResumablePlaybackPosition(saved.positionSec, durationSec)) return
+      // The playhead already moved (e.g. a URL renewal restore); do not hijack it.
+      if (video.currentTime > 1) return
+      const target =
+        durationSec > 0
+          ? Math.min(saved.positionSec, Math.max(0, durationSec - 0.1))
+          : saved.positionSec
+      if (!Number.isFinite(target) || target <= 0) return
+      video.currentTime = target
+      lastSaveAtMs = Date.now()
+      hasServerRecord = true
+      toast.info(
+        tRef.current("playbackPlayer.resumedFrom", {
+          time: formatPlaybackClock(target),
+        })
+      )
+    }
+
+    const loadRecord = async () => {
+      const result = await fetchPlaybackProgress(path)
+      if (disposed) return
+      record = result
+      recordLoaded = true
+      if (result) hasServerRecord = true
+      applyResume()
+    }
+
+    const onLoadedMetadata = () => applyResume()
+    const onTimeUpdate = () => {
+      if (video.paused || video.seeking) return
+      if (Date.now() - lastSaveAtMs < PLAYBACK_PROGRESS_SAVE_INTERVAL_MS) return
+      persist()
+    }
+    const onPause = () => {
+      if (video.ended) return
+      persist()
+    }
+    const onPlay = () => {
+      startedPlaying = true
+      lastSaveAtMs = Date.now()
+    }
+    const onEnded = () => {
+      // Finished files are forgotten so the next open starts from the beginning.
+      hasServerRecord = false
+      void deletePlaybackProgress(path)
+    }
+
+    void loadRecord()
+    video.addEventListener("loadedmetadata", onLoadedMetadata)
+    video.addEventListener("timeupdate", onTimeUpdate)
+    video.addEventListener("pause", onPause)
+    video.addEventListener("play", onPlay)
+    video.addEventListener("ended", onEnded)
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) applyResume()
+
+    return () => {
+      disposed = true
+      video.removeEventListener("loadedmetadata", onLoadedMetadata)
+      video.removeEventListener("timeupdate", onTimeUpdate)
+      video.removeEventListener("pause", onPause)
+      video.removeEventListener("play", onPlay)
+      video.removeEventListener("ended", onEnded)
+      if (!video.ended) persist({ keepalive: true })
+    }
+  }, [isVodPlayback, videoPath])
 
   useEffect(() => {
     if (preview) return

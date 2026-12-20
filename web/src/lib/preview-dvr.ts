@@ -27,6 +27,18 @@ export const PREVIEW_LIVE_MAX_LATENCY_SEC = 5
 export const PREVIEW_EDGE_PAD_PLAYING_SEC = 0.08
 export const PREVIEW_EDGE_PAD_PAUSED_SEC = 0.45
 
+/**
+ * Live-buffer chase (docs/PLAN-PLAYBACK-PROGRESS.md §2): while playing, not
+ * seeking and not loading, pull the playhead to the browser buffer edge when it
+ * falls more than this far behind, at most once per
+ * `PREVIEW_CHASE_MIN_INTERVAL_MS`. `PREVIEW_CHASE_PIN_SEC` is how close a user
+ * seek must land to the estimated live edge to resume chasing (further behind is
+ * "review" and suspends chasing until goLive / live reconnect / edge seek).
+ */
+export const PREVIEW_CHASE_THRESHOLD_SEC = 1
+export const PREVIEW_CHASE_MIN_INTERVAL_MS = 2000
+export const PREVIEW_CHASE_PIN_SEC = 1.5
+
 /** At the live edge, pull fast-forward back to 1x; slower-than-real-time speeds are kept. */
 export function resetPreviewPlaybackRate(el: HTMLMediaElement): void {
   if (el.playbackRate > 1) {

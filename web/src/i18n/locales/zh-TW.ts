@@ -281,6 +281,7 @@ export const common = {
     "danmakuParsing": "正在解析彈幕… {{percent}}%",
     "danmakuInjecting": "正在裝填彈幕… {{percent}}%",
     "videoLoading": "正在載入影片…",
+    "resumedFrom": "已從 {{time}} 繼續播放",
     "hoverPreviewLoading": "正在載入預覽畫面",
     "danmakuLoaded": "已裝填 {{count}} 個彈幕",
     "danmakuMissing": "如要支援彈幕/禮物記錄，請輸出同名的彈幕文件格式爲 JSONL",

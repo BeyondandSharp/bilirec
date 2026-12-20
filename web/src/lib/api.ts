@@ -144,6 +144,12 @@ class ApiClient {
       : `${base}?from=${encodeURIComponent(String(fromSec))}`;
   }
 
+  /** `/playback/progress` endpoint; `path` adds the `?path=` query for GET/DELETE. */
+  playbackProgressUrl(path?: string): string {
+    const base = `${this.originBase()}/playback/progress`;
+    return path === undefined ? base : `${base}?path=${encodeURIComponent(path)}`;
+  }
+
   // Token is handled by an HttpOnly cookie set by the server. We don't store it client-side.
 
   clearAuth() {

@@ -3,9 +3,14 @@ import { apiClient } from "@/lib/api"
 import { warnPreviewSessionEnd } from "@/lib/preview-debug"
 import { attachFmp4Live } from "@/lib/fmp4-live"
 import { installPreviewMseCapture } from "@/lib/preview-mse-capture"
+import { markPreviewProgrammaticSeek } from "@/lib/preview-chase"
 import {
+  PREVIEW_CHASE_MIN_INTERVAL_MS,
+  PREVIEW_CHASE_PIN_SEC,
+  PREVIEW_CHASE_THRESHOLD_SEC,
   PREVIEW_EDGE_PAD_PAUSED_SEC,
   PREVIEW_EDGE_PAD_PLAYING_SEC,
+  previewDvrWindow,
 } from "@/lib/preview-dvr"
 import {
   clampPreviewTarget,
@@ -78,6 +83,8 @@ const PREVIEW_READY_TIMEOUT_MS = 6000
 const PREVIEW_READY_POLL_MS = 80
 const PREVIEW_NEAR_LIVE_RECOVER_SEC = 1
 const PREVIEW_MIN_PENDING_SEEK_SEC = 0.05
+/** Poll interval for the live-buffer chase check (docs/PLAN-PLAYBACK-PROGRESS.md §2). */
+const PREVIEW_CHASE_POLL_MS = 500
 
 /** Attaches the matching playback engine (dynamically imported); returns its cleanup. */
 async function attachEngine(
@@ -238,8 +245,28 @@ export function usePreview(
     let infoUpdatedAt = 0
     let loadingLocal = false
     let desiredPlaying = true
+    // Live-buffer chase state: disabled while the user is reviewing (a seek more
+    // than PREVIEW_CHASE_PIN_SEC behind the estimated live edge), restored by
+    // goLive / live reconnect / a seek near the edge.
+    let chaseEnabled = true
+    let lastChaseAtMs = 0
+    let chaseTimer = 0
 
     const aborted = (token: number) => disposed || sessionEnded || token !== opToken
+
+    /**
+     * Programmatic seek that must not reset danmaku / overlay cursors. Marks the
+     * element first so the resulting `seeking`/`seeked` events see the marker.
+     */
+    const programmaticSeek = (
+      el: HTMLVideoElement,
+      targetSec: number,
+      epsSec = 0.01
+    ) => {
+      if (Math.abs(el.currentTime - targetSec) <= epsSec) return
+      markPreviewProgrammaticSeek(el)
+      el.currentTime = targetSec
+    }
 
     const clearPollTimer = () => {
       if (pollTimer) {
@@ -252,6 +279,37 @@ export function usePreview(
         window.clearTimeout(retryTimer)
         retryTimer = 0
       }
+    }
+    const clearChaseTimer = () => {
+      if (chaseTimer) {
+        window.clearInterval(chaseTimer)
+        chaseTimer = 0
+      }
+    }
+    /**
+     * Pull the playhead to the browser buffer edge when it drifts more than
+     * PREVIEW_CHASE_THRESHOLD_SEC behind while playing. Skipped while loading,
+     * seeking, paused, or reviewing; at most once per
+     * PREVIEW_CHASE_MIN_INTERVAL_MS. Works the same for flv / ts / fmp4 since it
+     * only reads the <video> element's buffered range (mpegts.js
+     * liveBufferLatencyChasing stays off).
+     */
+    const chaseLiveBuffer = () => {
+      if (disposed || sessionEnded || loadingLocal || !chaseEnabled) return
+      const el = getVideo()
+      if (!el || el.paused || el.seeking) return
+      if (el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return
+      const win = previewDvrWindow(el)
+      if (!win) return
+      if (win.end - el.currentTime <= PREVIEW_CHASE_THRESHOLD_SEC) return
+      const now = Date.now()
+      if (now - lastChaseAtMs < PREVIEW_CHASE_MIN_INTERVAL_MS) return
+      lastChaseAtMs = now
+      programmaticSeek(
+        el,
+        Math.max(win.start, win.end - PREVIEW_EDGE_PAD_PLAYING_SEC),
+        0.001
+      )
     }
     const clearReady = () => {
       readyCleanup?.()
@@ -286,6 +344,7 @@ export function usePreview(
       opToken += 1
       clearPollTimer()
       clearRetryTimer()
+      clearChaseTimer()
       closeStream()
       setLoadingState(false)
       setPendingTargetSec(null)
@@ -405,7 +464,7 @@ export function usePreview(
                   Math.max(containing.startSec, containing.endSec - pad)
                 )
           if (Math.abs(el.currentTime - desired) > 0.01) {
-            el.currentTime = desired
+            programmaticSeek(el, desired)
           }
         } else if (ranges.length > 0) {
           const last = ranges[ranges.length - 1]
@@ -415,7 +474,7 @@ export function usePreview(
               : PREVIEW_EDGE_PAD_PLAYING_SEC
           const desired = Math.max(last.startSec, last.endSec - pad)
           if (Math.abs(el.currentTime - desired) > 0.01) {
-            el.currentTime = desired
+            programmaticSeek(el, desired)
           }
         }
       }
@@ -612,6 +671,8 @@ export function usePreview(
       resetTimeline: boolean
     }) {
       if (disposed || sessionEnded) return
+      // A live connection always resumes chasing.
+      chaseEnabled = true
       const token = ++opToken
       clearPollTimer()
       clearRetryTimer()
@@ -723,6 +784,9 @@ export function usePreview(
       if (!info || start == null || !el) return
       const edge = previewEstimatedEdgeSec(info, infoUpdatedAt, Date.now())
       const target = clampPreviewTarget(targetSec, info.startSec, edge)
+      // A user seek further than PREVIEW_CHASE_PIN_SEC behind the estimated live
+      // edge is "review": suspend chasing until goLive / seek back near the edge.
+      chaseEnabled = edge - target <= PREVIEW_CHASE_PIN_SEC
       const plan = planPreviewSeek({
         targetSec: target,
         streamStartSec: start,
@@ -753,6 +817,7 @@ export function usePreview(
 
     function goLiveInternal() {
       if (disposed || sessionEnded || loadingLocal) return
+      chaseEnabled = true
       const info = currentInfo
       const el = getVideo()
       if (!info || !el) return
@@ -793,12 +858,14 @@ export function usePreview(
     }
 
     startLiveConnect({ intendedPlaying: true, resetTimeline: true })
+    chaseTimer = window.setInterval(chaseLiveBuffer, PREVIEW_CHASE_POLL_MS)
 
     return () => {
       disposed = true
       opToken += 1
       clearPollTimer()
       clearRetryTimer()
+      clearChaseTimer()
       closeStream()
       actionsRef.current = null
     }

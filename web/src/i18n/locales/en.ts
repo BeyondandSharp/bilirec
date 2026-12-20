@@ -283,6 +283,7 @@ export const common = {
     danmakuParsing: "Parsing danmaku… {{percent}}%",
     danmakuInjecting: "Injecting danmaku… {{percent}}%",
     videoLoading: "Loading video…",
+    resumedFrom: "Resumed from {{time}}",
     hoverPreviewLoading: "Loading preview frame",
     danmakuLoaded: "Loaded {{count}} danmaku comments",
     danmakuMissing: "To show danmaku/gifts, export a danmaku file with the same name in JSONL format",
