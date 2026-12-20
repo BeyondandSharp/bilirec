@@ -686,3 +686,53 @@ D028 的历史 spool 在录制期间为每个分段多写一份临时文件（�
 LIVE / 延迟秒数、“正在定位…”与全局配置页不变。验证：`tsc --noEmit`、`eslint` 通过，
 被删除的标识符与三语 i18n 键无残留引用。`web/dist` 未重建（未跟踪，部署构建时刷新）；
 浏览器交互仍需手工回归。
+
+## D031 (2026-12-21, Lead) — 播放进度记忆；预览追帧与事件回放反向扫描
+
+按 `docs/PLAN-PLAYBACK-PROGRESS.md` 执行。三个提交：进度记忆后端 `762558c`、事件回放
+`4031b82`、前端 `183609f`。使用者在两项需求上的选择：进度**存服务端**、再次打开**自动
+跳转并提示**；弹幕延迟**保持弹幕与画面同步，开启追帧让两者一起更快**。
+
+### 播放进度记忆
+
+- 服务端 `internal/services/playprogress`：`DATABASE_DIR/playback_progress.db`（bbolt），
+  按规范化相对路径记录 `positionSec` / `durationSec` / `updatedAtMs`。容量
+  `PLAYBACK_PROGRESS_MAX_ENTRIES`（默认 30，范围 0–1000，0 关闭）每次写入时读取生效值，
+  **写入后立即生效**；超出按 `updatedAtMs` 淘汰最旧；“看完”位置
+  （`positionSec >= durationSec - max(1, min(10, durationSec*0.02))`）删除记录。
+- 接口 `GET / PUT / DELETE /playback/progress`（admin + viewer），见 `docs/INTERFACES.md` §8.6。
+- 前端仅 VOD 生效（预览不记忆）：打开时查询、`loadedmetadata` 后自动续播并 toast；播放中
+  每 5 秒、暂停、卸载（keepalive）保存；播完或回到开头（< 5 秒）删除；请求失败静默。
+- 与计划的偏差：关闭记忆（容量 0）时 `GET` 也按无记录处理（旧记录保留，重新启用后恢复）；
+  越界或不可解析的容量值回退默认 30 并告警；`..` 按路径段判断（不误伤标题含 “...” 的
+  文件名）。
+- 审核补的一处：把该键加入 `configfile.HotApplyKeys`，否则 `PUT /config` 会把它列进
+  `restart_required`，与“立即生效”的实际行为不一致。
+
+### 预览弹幕延迟
+
+排查结论：后端链路（WS → `PublishEvent` → SSE）只有亚毫秒到数毫秒；延迟来自“弹幕等
+播放头”——事件按 `ts <= currentTime + 0.05` 才显示，而预览画面落后直播边缘 0.1 到数秒
+（未开启追帧）。次因是带 `from` 的订阅要先扫描整个侧车文件才转实时。
+
+- 通用追帧（前端，三种格式统一，未启用 mpegts.js 内置 `liveBufferLatencyChasing`）：
+  播放中落后缓冲末端超过 1 秒即跳到末端，2 秒内最多一次；用户往回拖超过 1.5 秒即视为
+  回看并停止追帧，`goLive`、直播重连、拖回边缘附近恢复；追帧与初始对齐的程序化 seek
+  不清空弹幕、不重置 overlay 游标。LIVE 判定不变。
+- 事件回放（后端 `events.go`）：从侧车末尾按 64 KiB 块反向定位“最右一个 `ts < from` 的
+  完整行”，再从其后向前流式输出；语义不变。`ts` 非单调时以反向定位到的边界为准。
+- 已知未改：`originSec` 与事件墙钟锚点相差几十到数百毫秒；侧车写缓冲（256 KB / 15 s）
+  使加入瞬间可能漏发尚未落盘的事件；长会话前端事件合并 O(n)。
+
+### 验证
+
+- `go build ./...`、`go vet ./...`、`go test -race ./internal/services/playprogress/...
+  ./internal/controllers/playback/... ./internal/services/preview/...
+  ./internal/controllers/preview/... ./internal/services/settings/...
+  ./internal/modules/config/... ./internal/modules/configfile/...`、
+  `go test -short -count=1 ./...` 通过。
+- 回放测试：2 万行侧车尾部加入时读取 ≤ 4 块；`from` 取文件头/中间/末尾/文件外/0/负值时
+  输出与全量扫描逐行一致；跨块行、空文件、不完整尾行、`yield` 中止、非单调 `ts`。
+- 前端 `tsc --noEmit` 与 `eslint`（改动文件）通过；`web/` 无测试框架，浏览器交互需手工
+  回归：续播与提示、播完清除、容量设为 3 后淘汰、设为 0 后不记忆；预览三种格式的追帧、
+  回看不追帧、追帧不清弹幕。
