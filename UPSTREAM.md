@@ -21,10 +21,19 @@
     resolve conflicts in favor of the fork's deploy/CI layout, then update this file.
   - 2026-12-14: `v0.5.0` 未整 tag merge；只回移了安全与录制正确性 P0-P1（见
     `docs/DECISIONS.md` D026），pinned tag 仍为 `v0.4.1`。
+  - 2026-12-22: 重新 fetch 核对，`upstream/main` 与 `upstream/develop` 仍为 `v0.5.0`
+    （`f553db5`），没有新提交；本仓库已按 D026/D027 回移的范围不变，pinned tag 仍为
+    `v0.4.1`。
 
 - Reference sources (read-only, NOT distributed, gitignored under `refs/`):
   - https://github.com/BililiveRecorder/BililiveRecorder — GPL-3.0-only; FLV repair behavior reference.
+    - 2026-12-22 快照更新到 `7c223ae0ca32fe96201d18b6558ad066f8082844`（`dev`，2026-11-24）。
+      自上一快照以来只有 .NET 10 升级、NuGet/npm 依赖刷新、WBI 暴露给用户脚本等改动，
+      FLV 规则/管线逻辑没有变化（`RemoveDuplicatedChunkRule` 仅改 farmhash API 用法）。
   - https://github.com/biliup/biliup — MIT; streamlink/ffmpeg downloader reference.
+    - 2026-12-22 快照从 `v1.3.1`（`336de37`）更新到 `v1.5.1`（`13b5fb2`），共 129 个提交。
+      只追踪与录制/下载相关的改动；本轮实际回移的子集与未移植候选见 `docs/DECISIONS.md`
+      D032。客户端/上传/移动端/编辑器/多平台 VOD 等改动不适用于本 fork。
 
 - Frontend (vendored, source only): `web/`
   - Upstream: https://github.com/bilirec/bilirec-web

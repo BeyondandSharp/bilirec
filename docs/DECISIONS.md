@@ -736,3 +736,136 @@ LIVE / 延迟秒数、“正在定位…”与全局配置页不变。验证：`
 - 前端 `tsc --noEmit` 与 `eslint`（改动文件）通过；`web/` 无测试框架，浏览器交互需手工
   回归：续播与提示、播完清除、容量设为 3 后淘汰、设为 0 后不记忆；预览三种格式的追帧、
   回看不追帧、追帧不清弹幕。
+
+## D032 (2026-12-22, Lead) — 同步上游状态并回移 biliup v1.5.1 的录制相关更新
+
+### 上游与参考快照
+
+- `bilirec` 上游：重新 fetch 核对，`upstream/main` 与 `upstream/develop` 仍为 `v0.5.0`
+  （`f553db5`），无新提交；本仓库已按 D026/D027 回移的范围不变。
+- `refs/biliup` 从 `v1.3.1`（`336de37`）更新到 `v1.5.1`（`13b5fb2`，129 个提交）。
+  v1.4.0 之后的绝大部分改动是上传/移动端/编辑器/多平台 VOD/集群（fleet）等本 fork 不做的
+  功能；逐块审查了 FLV/TS/fMP4、预览播放器、B 站拉流与安全、弹幕协议、钩子/子进程、录制
+  状态与分段生命周期。
+- `refs/BililiveRecorder` 更新到 `7c223ae`（2026-11-24）；自上一快照以来只有 .NET 10、
+  依赖刷新与 WBI 用户脚本暴露，FLV 规则逻辑无变化，无需回移。
+
+### 1. 解析器边界加固（biliup `bd063db`、`7e7331f`）
+
+- `internal/flvmeta/amf.go`：AMF0 严格数组在分配前用 uint64 校验 `count` 不超过剩余输入
+  字节数（每元素至少 1 字节），预分配容量上限 1024；空数组与后续字段解析保持，任一元素损坏
+  仍整体返回错误。
+- `internal/services/preview/index_fmp4.go`、`internal/services/subtitle/fmp4.go`：
+  `trun.sample_count` 上限 `MAX_TRUN_SAMPLES = 1_000_000`（与上游一致）；per-sample 表用
+  uint64 预校验长度/边界/溢出；无 per-sample duration 时走 `count * defaultDuration` 饱和
+  快速路径；字幕 `parseTrun` 不再靠 `off` 推进循环，避免畸形分片卡住录制 pipeline。
+- 回归：新增 AMF0 空数组/`0xFFFFFFFF`/截断元素用例；preview 与 subtitle 各新增
+  `0xFFFFFFFF`、表越界、乘法溢出、截断头用例，5 秒看门狗 + 分配量断言。
+
+### 2. 媒体拉流链路移除账号 Cookie（biliup `df441ea`）
+
+- `StreamRequestHeaders()` 不再返回 Cookie（只剩 User-Agent/Referer/Origin），外部
+  ffmpeg/streamlink 与封面抓取不再拿账号 Cookie；`liveStreamClient` 与 HLS playlist/segment
+  客户端不再同步任何 Cookie（含 buvid3）；`syncCookies()` 改为同步执行且只写 `liveClient`，
+  `cookieMu` 串行化可由本仓库控制的 Cookie 写入与弹幕身份快照；`stripAuthCookies` 仍清理
+  所有客户端残留。
+- 依据：上游流请求/ CDN 探测完全不带 Cookie；本仓库没有 HLS 必须依赖 buvid3 的测试或代码
+  证据。风险：若 B 站某 CDN 后续要求匿名设备 Cookie，需要只对媒体客户端回退保留
+  `buvid3/buvid4`。resty 请求构造无锁读 `Client.Cookies` 的既有理论竞态未完全消除（已在
+  代码注释说明），但后台旧 Cookie 回写与登录后短暂无 Cookie 的窗口已消除。
+- 测试：头函数无 Cookie；登录后仅 `liveClient` 有 Cookie；登出后媒体客户端为空；
+  `syncCookies`/`stripAuthCookies` 并发 `-race` 通过。
+
+### 3. `force_source` 真正请求原画（biliup `08222f3`）
+
+- 忠实移植 `rewriteForceSourceURL`：去掉 `live_*_bluray` 等二压后缀、query 中 `sk` 截到
+  32 字节、保留 fragment 与其余参数/编码；已有 `suffix=origin|uhd|maxhevc`、无 `live_` 段、
+  无二压后缀时返回原 URL。qn=20000（4K）不重写。
+- 流选择顺序改为先 `applyCN01HostReplacement` 再 `applyForceSourcePreference`；合格候选在
+  原 URL 之前插入重写后的原画 URL，保留原 URL 作为回退，去重并保持稳定序。
+- 未扩展 `BILI_REPLACE_CN01` 主机格式（裸名自动补 `.bilivideo.com`、逗号拆分）；
+  `docs/FEATURES-V2.md` §6 已改为实际语义。
+- 测试：重写表驱动（`_bluray`/显式 suffix/已有原画/短 `sk`/HLS/fragment 等）与选择流程
+  （优先重写并保留回退、4K 不重写、关闭不变、cn01+force 顺序/探测次数、去重）。
+
+### 4. 弹幕身份与登录态失败路径（biliup `e3bb8a1`、`dfdcb96`）
+
+- `DanmakuIdentity()` 与 token 请求统一使用 `liveClient` Cookie 快照：uid 优先取有效
+  `DedeUserID`、buvid3 取同一快照；仅完全无登录 Cookie 时回退 `Session.Account.Mid`；与
+  account mid 不一致时脱敏告警并以 Cookie 身份为准；SESSDATA 存在但缺少/非法 DedeUserID
+  时拒绝该身份。
+- `GetDanmuInfo` 登录态（uid!=0 或存在 SESSDATA）下请求失败、解析/API 错误、token 为空均
+  返回错误（由 supervisor 重连重试），不再静默降级为匿名连接；匿名模式的降级到默认 host +
+  空 token 保持不变。错误信息不含 Cookie/token/uid。
+- 测试：`danmaku_test.go` 覆盖 Cookie 身份优先、匿名、缺失/非法/冲突 DedeUserID、buvid3
+  回退、登录态空 token/风控/HTTP 错误、匿名降级与正常成功。
+
+### 5. 弹幕连接可靠性（biliup `e3bb8a1`、`dfdcb96`、`98370ec`）
+
+- `session.go`：按 API 顺序尝试全部 host 候选并过滤空 host、非法端口回退 443，默认
+  `broadcastlv.chat.bilibili.com:443` 作为最后兜底；每个候选在 `auto` 下保留一次 wss→ws
+  回退；全部失败返回最后错误交由 supervisor 重连。
+- `livews.go`：`opEnterResp` 必须为合法 JSON 且含数字 `code` 且为 0，否则记录 fatal error
+  并关闭连接使 `Run` 返回（触发重连）；`dispatch` 校验 `headerLen >= 16`、`packLen >=
+  headerLen`，按 headerLen 切 body；日志不输出响应 body。
+- `SUPER_CHAT_MESSAGE_JP` 与普通 SC 共用处理器，按 `data.id` 跨命令去重（1024 条 FIFO 环，
+  id=0 不去重）；SuperChat 开关语义与 JSONL/XML 字段不变。
+- 测试：host 回退/全失败/默认 host、进房 code=0/-101/缺 code/非数字/非 JSON、扩展 headerLen、
+  截断尾包、SC 普通/JP/重复/上限淘汰/关闭开关。
+
+### 6. 外部下载器 URL 校验与日志脱敏（biliup `029d5c9`、`bd063db`）
+
+- 新增 `downloader.ValidateExternalURL`：拒绝空串、前导 `-`、ASCII 空白/控制字符、非
+  http/https、缺主机、userinfo；ffmpeg/streamlink 在 `NormalizeURL` 与启动子进程前校验，
+  失败返回 `ErrInvalidExternalURL`（错误内含脱敏 URL）。
+- `streamlinkArgs` 改为 `... -O -- <URL> best`：`-O` 必须位于 `--` 之前，streamlink 8.6.2
+  实测 `-- URL best -O` 会报 unrecognized arguments；旧版本按 argparse 语义理论上兼容。
+- 新增 `utils.RedactURL` / `RedactURLsInText` / `RedactError`：保留 scheme/host/path，query
+  值、userinfo、fragment 打码；`recorder/start_internal.go` 的 `urlPreview`/错误日志、
+  downloader 启动错误与子进程 stderr、cover 错误/日志均使用脱敏结果；实际拉流 URL 与错误链
+  不变。返回给上层的原始错误未改写，若上层直接打印仍需使用脱敏工具。
+
+### 7. 断流恢复窗口只在真实录到媒体后重置（biliup `ac5a0da`、`8f07708`）
+
+- `Info` 新增持久恢复窗口（起点、累计尝试次数）与当前分段实际写入字节计数；`pipelineHooks`
+  的 `OnBytesWritten` 累加分段计数，`revCarry` 在 `pipe.Close()`（同步落盘/延迟建文件并触发
+  回调）之后判定 `hadMedia`，仅此时重置窗口、尝试次数与 backoff。
+- `recover` 不再每次调用重置 `attempt/retryStart`：首次进入建立窗口并保证至少尝试一次；
+  已有未重置窗口时在尝试前检查 `MaxRetrySeconds`/`MaxRecoveryAttempts`，超限直接
+  `giveUpRecover`；连接成功但未录到媒体不会重置窗口/次数/backoff，从而消除“仍在线但 CDN
+  每次 200 + FLV 头即 EOF → 恢复成功 → 无限重连”的循环。
+- 额外按 `8f07708` 在 `recover` 入口检查 `OUTPUT_DIR` 是否存在且为目录，缺失则停止恢复。
+  `Service` 增加仅测试注入的 `recoveryStart` seam。
+- 判定依据是 writer 实际写入字节（>0），不是解析 FLV 结构；仅头/metadata 超过
+  `SKIP_SMALL_FLUSH_THRESHOLD`（默认 1MB）的极端情况仍会被视为进展，未像上游那样解析
+  `flv_has_media`。HLS 同样沿用 writer 写入判定。
+- 测试：新增持久窗口状态、空分段/有媒体重置、空连接累计到 give up、媒体进展开新窗口、
+  窗口超时先于尝试、零窗口仍允许首次尝试、输出目录缺失；原 `TestRecoveryStopReason*` 与
+  panic 恢复测试保持通过。
+
+### 验证
+
+- `gofmt -l <改动文件>` 无输出；`go build ./...`、`go vet ./...` 通过。
+- `go test -short -count=1 ./...`：除 `pkg/flv` 的 `TestRealtimeFixer_MemoryLeak` GC 效率
+  偶发低于 75%（本次 70.9%，D027 已在基线上记录同样波动、本包未改动；复跑 3 次 2 次通过）
+  外全部通过。
+- 受影响包 `go test -race -count=1 ./internal/modules/bilibili/... ./internal/services/danmaku/...
+  ./internal/services/recorder/... ./internal/services/preview/... ./internal/services/subtitle/...
+  ./internal/flvmeta/... ./internal/services/downloader/... ./utils/... ./internal/services/cover/...`
+  全部通过。
+- 未执行 `-tags integration` 的真实直播用例；仍需实机手工回归：无 Cookie 的 FLV/HLS 录制、
+  force_source 原画地址、空流房间的有限恢复、弹幕多 host 回退/进房失败重连、streamlink 旧版本
+  `--` 兼容、日志脱敏后的排障可读性。
+
+### 审查后未移植的 biliup 候选（留作后续）
+
+- HLS 序列间隙/永久丢片触发分段轮转（`3f504f9`）：`pkg/hls` 已有 `OnSegmentGap` 但未接线到
+  录制轮转；需要把 gap 信号从流层可靠传到 recorder 并处理 TS/fMP4 重新写头，本轮未动。
+- AAC 序列头变化触发切段（`7cbc5f0`）：需同时处理音视频头同块变化、关键帧对齐与避免空中间
+  段；直接按现有视频头逻辑扩展会重复切段，留待单独设计。
+- Web `.ts` 录像播放（`b948f8b`）、播放器跨源 Cookie 条件化、预览媒体/SSE 写超时与最大存活
+  （`43305d5`）、低磁盘清理避让转码/修复队列（`4457a33`）、封面抓取 SSRF 校验（`1fca2c8`）、
+  WBI `nav` 无超时/短 key 防护（第三方库，`e3bb8a1`）、FLV “至少一个媒体 tag 才转正”
+  （`ff8de24`）、封面临时文件唯一化（`5defa2b`）均未移植。
+- 上传/投稿/编辑器/移动端/集群/HA/多平台（YouTube、抖音、斗鱼、虎牙等）改动与本 fork 的
+  “只做 B 站录制”定位不符，明确不移植。
