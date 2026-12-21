@@ -56,12 +56,32 @@ type Info struct {
 	rotationReasonMu  sync.Mutex
 	rotationReason    string
 
+	// Persistent reconnect window shared by every recover() call of this
+	// session (biliup ac5a0da ReconnectWindow / recorded_media semantics). The
+	// window starts on the first recovery attempt and is only cleared when a
+	// finished segment actually wrote media bytes; a connection that produced
+	// only an FLV header/metadata or 0 bytes must not extend it. Stored as
+	// atomics because stats/tests may read the state while the recording
+	// goroutine updates it.
+	recoveryWindowStart atomic.Int64 // unix nanoseconds; 0 = no active window
+	recoveryAttempts    atomic.Uint64
+
+	// segmentWrittenBytes counts bytes the current segment's writer actually
+	// accepted through pipelineHooks.OnBytesWritten (it is not a count of FLV
+	// header bytes received from the network). It is cleared at the start of
+	// each revCarry and read after pipe.Close(), which synchronously flushes /
+	// creates the file and emits OnBytesWritten, to decide hadMedia.
+	segmentWrittenBytes atomic.Uint64
+
 	ctx          context.Context
 	cancel       context.CancelFunc
 	startOptions RecordStartOptions
 	room         *bilibili.LiveRoomInfoDetail
-	backoff      backoff.Backoff
-	chunkPool    *pool.BucketedBytesPool
+	// backoff is advanced by recover() failures. It is only reset when a
+	// segment with real media ends (resetRecoveryWindow), never merely because
+	// a recovery connection was established.
+	backoff   backoff.Backoff
+	chunkPool *pool.BucketedBytesPool
 
 	sessionID       string
 	segmentOpenTime time.Time
@@ -158,6 +178,80 @@ func (r *Info) resetSegmentRotation(start time.Time) {
 	r.rotationReasonMu.Lock()
 	r.rotationReason = ""
 	r.rotationReasonMu.Unlock()
+}
+
+// recoveryWindowStarted returns the start of the persistent reconnect window,
+// or the zero time when no window is active (fresh session or a segment with
+// real media progress reset it).
+func (r *Info) recoveryWindowStarted() time.Time {
+	ns := r.recoveryWindowStart.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// beginRecoveryWindow opens the persistent reconnect window at now when none
+// is active and returns its start. An existing window is kept so attempts
+// accumulate across recover() calls until real media progress resets it
+// (biliup ReconnectWindow::started is only reset via ReconnectWindow::default).
+func (r *Info) beginRecoveryWindow(now time.Time) time.Time {
+	ns := now.UnixNano()
+	if r.recoveryWindowStart.CompareAndSwap(0, ns) {
+		return now
+	}
+	return r.recoveryWindowStarted()
+}
+
+// recoveryAttemptCount returns the number of recovery attempts already made
+// in the current persistent window.
+func (r *Info) recoveryAttemptCount() int {
+	return int(r.recoveryAttempts.Load())
+}
+
+// beginRecoveryAttempt records one actual recovery attempt in the current
+// window and returns the cumulative attempt number within that window.
+func (r *Info) beginRecoveryAttempt() int {
+	return int(r.recoveryAttempts.Add(1))
+}
+
+// resetRecoveryWindow clears the reconnect window, its cumulative attempt
+// count and the retry backoff. It is only called when a finished segment
+// actually wrote media bytes (biliup ac5a0da: recorded_media == Some(true)),
+// never on a bare connection or a header-only/empty segment.
+func (r *Info) resetRecoveryWindow() {
+	r.recoveryWindowStart.Store(0)
+	r.recoveryAttempts.Store(0)
+	if r.backoff != nil {
+		r.backoff.Reset()
+	}
+}
+
+// resetSegmentMediaProbe clears the per-segment written-byte counter at the
+// start of a segment.
+func (r *Info) resetSegmentMediaProbe() {
+	r.segmentWrittenBytes.Store(0)
+}
+
+// addSegmentWrittenBytes records bytes actually written by the current
+// segment's writer (from pipelineHooks.OnBytesWritten).
+func (r *Info) addSegmentWrittenBytes(n int) {
+	if n > 0 {
+		r.segmentWrittenBytes.Add(uint64(n))
+	}
+}
+
+// finishSegmentMediaProbe evaluates the segment after pipe.Close() has
+// synchronously flushed/created the file and emitted OnBytesWritten. A segment
+// with any real written bytes counts as media progress and resets the
+// reconnect window; an empty connection (0 bytes, or only an FLV header /
+// metadata that never crossed the writer threshold) does not.
+func (r *Info) finishSegmentMediaProbe() bool {
+	if r.segmentWrittenBytes.Load() == 0 {
+		return false
+	}
+	r.resetRecoveryWindow()
+	return true
 }
 
 // addSegmentBytes records bytes written into the current segment and requests a

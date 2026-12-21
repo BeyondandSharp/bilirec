@@ -51,6 +51,7 @@ func (r *Service) pipelineHooks(roomID int, info *Info) rs.PipelineHooks {
 			},
 			OnBytesWritten: func(n int) {
 				info.bytesWritten.Add(uint64(n))
+				info.addSegmentWrittenBytes(n)
 			},
 		}
 	}
@@ -64,6 +65,7 @@ func (r *Service) pipelineHooks(roomID int, info *Info) rs.PipelineHooks {
 		},
 		OnBytesWritten: func(n int) {
 			info.bytesWritten.Add(uint64(n))
+			info.addSegmentWrittenBytes(n)
 			sess.AddBytesWritten(n)
 		},
 		OnFlush: func(ev processors.FlushEvent) {

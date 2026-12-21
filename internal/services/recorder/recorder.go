@@ -89,6 +89,11 @@ type Service struct {
 	ctx   context.Context
 	wg    sync.WaitGroup
 	reser tx.Coordinator[int]
+
+	// recoveryStart is a test seam for recover(); nil means internalStart.
+	// Tests inject a fake to exercise the recovery state machine without
+	// network or Bilibili API dependencies.
+	recoveryStart func(internalStartParams) error
 }
 
 func NewService(
@@ -431,6 +436,10 @@ func (r *Service) rev(roomId int, ch <-chan []byte, info *Info, ctx context.Cont
 // be dropped at the segment boundary.
 func (r *Service) revCarry(roomId int, ch <-chan []byte, info *Info, ctx context.Context, pipe *pipeline.Pipe[[]byte], carry []byte, findBoundary func([]byte, bool) int) ([]byte, error) {
 	log := log.With("room", roomId)
+	// Each segment gets a fresh media-progress probe. biliup ac5a0da tracks
+	// recorded_media per download attempt: only a segment that actually wrote
+	// media is progress; FLV headers/metadata/sequence headers are not.
+	info.resetSegmentMediaProbe()
 	r.m.StreamConnectionActive(roomId, true)
 	defer func() {
 		// Stop() already calls RecordingStopped + UnregisterRecorderRoom; clearing
@@ -439,6 +448,14 @@ func (r *Service) revCarry(roomId int, ch <-chan []byte, info *Info, ctx context
 			r.m.StreamConnectionActive(roomId, false)
 		}
 		pipe.Close()
+		// pipe.Close() synchronously runs the writer's final flush / deferred
+		// file creation and emits OnBytesWritten, so evaluate the per-segment
+		// written-byte counter only after it returns. Only a segment with real
+		// written media resets the persistent reconnect window/attempts and
+		// the retry backoff; an empty or header-only connection must not.
+		if info.finishSegmentMediaProbe() {
+			log.Debugf("当前分段已写入媒体数据，重置断流恢复窗口")
+		}
 		outputPath := info.OutputPath()
 		go r.finalize(roomId, info, outputPath, info.isAudioOnly.Load())
 	}()
@@ -557,6 +574,20 @@ func (r *Service) checkRecordingDurationPeriodically(roomId int, ctx context.Con
 	}
 }
 
+// recoveryWindowExhausted reports whether the current persistent reconnect
+// window has no time or attempt budget left for another attempt. The window
+// starts on the first recovery attempt and is only reset after a segment with
+// real media progress (biliup ac5a0da ReconnectWindow / recorded_media).
+func (r *Service) recoveryWindowExhausted(elapsed time.Duration, attempts int) (string, bool) {
+	if elapsed >= time.Duration(r.cfg.MaxRetrySeconds)*time.Second {
+		return metrics.ReasonRetryTimeout, true
+	}
+	if attempts >= r.cfg.MaxRecoveryAttempts {
+		return metrics.ReasonMaxAttempts, true
+	}
+	return "", false
+}
+
 // recoveryStopReason decides whether the recovery loop must give up.
 // A room that is no longer live is final; other errors share the configured
 // short recovery window AND the legacy max-attempts cap.
@@ -564,13 +595,39 @@ func (r *Service) recoveryStopReason(err error, attempt int, elapsed time.Durati
 	if err == ErrStreamNotLive {
 		return metrics.ReasonNotLive, true
 	}
-	if elapsed >= time.Duration(r.cfg.MaxRetrySeconds)*time.Second {
-		return metrics.ReasonRetryTimeout, true
+	return r.recoveryWindowExhausted(elapsed, attempt)
+}
+
+// logRecoveryStop logs why the recovery loop gives up for the given reason.
+func (r *Service) logRecoveryStop(l logger.Logger, reason string) {
+	switch reason {
+	case metrics.ReasonNotLive:
+		l.Infof("直播已下线，停止恢复")
+	case metrics.ReasonRetryTimeout:
+		l.Infof("断流恢复窗口已结束（%d 秒），停止恢复", r.cfg.MaxRetrySeconds)
+	case metrics.ReasonMaxAttempts:
+		l.Infof("已达到最大恢复次数（%d），不再恢复", r.cfg.MaxRecoveryAttempts)
 	}
-	if attempt >= r.cfg.MaxRecoveryAttempts {
-		return metrics.ReasonMaxAttempts, true
+}
+
+// outputDirAvailable reports whether the configured output directory exists and
+// is a directory. An empty OutputDir is treated as available so legacy relative
+// path behavior is unchanged. Mirrors biliup 8f07708 missing_output_dir: fail a
+// session instead of reconnecting forever into a directory that cannot exist.
+func (r *Service) outputDirAvailable() bool {
+	if r.cfg == nil || r.cfg.OutputDir == "" {
+		return true
 	}
-	return "", false
+	st, err := os.Stat(r.cfg.OutputDir)
+	return err == nil && st.IsDir()
+}
+
+// startRecoveryStream calls the recover() seam, defaulting to internalStart.
+func (r *Service) startRecoveryStream(p internalStartParams) error {
+	if r.recoveryStart != nil {
+		return r.recoveryStart(p)
+	}
+	return r.internalStart(p)
 }
 
 // Note: Each recovery attempt creates a NEW file with a new fileTime stamp
@@ -588,20 +645,51 @@ func (r *Service) recover(roomId int) {
 		l.Infof("当前正在恢复流，跳过本次恢复")
 		return
 	}
+
+	// biliup 8f07708 missing_output_dir: stop instead of reconnecting forever
+	// when the recording directory is missing or inaccessible.
+	if !r.outputDirAvailable() {
+		l.Errorf("录像目录不存在或不可访问，停止恢复：%s", r.cfg.OutputDir)
+		r.giveUpRecover(roomId, info, metrics.ReasonOther)
+		return
+	}
+
 	l.Infof("正在尝试恢复流录制...")
 
 	info.status.Store(recoveringPtr)
 	r.m.StreamConnectionActive(roomId, false)
 	r.m.RecordingRecovering(roomId, true)
-	attempt := 1
-	retryStart := time.Now()
+
+	// Persistent reconnect window shared by every recover() call of this
+	// session (biliup ac5a0da ReconnectWindow / recorded_media). The window is
+	// opened on the first recovery attempt and only reset when a segment wrote
+	// real media bytes (revCarry defer). An empty connection (FLV header /
+	// metadata only, or 0 bytes) must not open a new window, reset attempts or
+	// reset backoff, otherwise a still-live room whose CDN returns 200 + FLV
+	// header then EOF would reconnect forever.
+	now := time.Now()
+	windowStart := info.recoveryWindowStarted()
+	if windowStart.IsZero() {
+		// Fresh window: always allow at least one attempt, preserving the
+		// legacy "zero MaxRetrySeconds still tries once" behavior.
+		windowStart = info.beginRecoveryWindow(now)
+	} else if reason, stop := r.recoveryWindowExhausted(now.Sub(windowStart), info.recoveryAttemptCount()); stop {
+		// The previous recovery connection produced no media progress; do not
+		// start another one once the window/attempt budget is spent.
+		r.logRecoveryStop(l, reason)
+		r.giveUpRecover(roomId, info, reason)
+		return
+	}
+
 	for {
 		if err := info.ctx.Err(); err != nil {
 			l.Infof("录制任务已停止，终止恢复")
 			return
 		}
 
-		err := r.internalStart(internalStartParams{
+		// Count every actual recovery attempt in the persistent window.
+		attempt := info.beginRecoveryAttempt()
+		err := r.startRecoveryStream(internalStartParams{
 			roomId:  roomId,
 			opts:    info.startOptions,
 			ctx:     info.ctx,
@@ -612,7 +700,10 @@ func (r *Service) recover(roomId int) {
 			l.Info("直播流恢复成功")
 			r.m.RecordingRecoverySucceeded(roomId)
 			r.m.RecordingRecovering(roomId, false)
-			info.backoff.Reset()
+			// Do NOT reset the window, attempt count or backoff here: only a
+			// segment with real media progress resets them (revCarry defer).
+			// Resetting on connection success would let an empty connection
+			// loop forever.
 			return
 		}
 
@@ -646,15 +737,8 @@ func (r *Service) recover(roomId int) {
 
 			// Only recover a disconnect while the room is still live. A normal
 			// stream end (LiveStatus != 1) is final: no retry window/status.
-			if reason, stop := r.recoveryStopReason(err, attempt, time.Since(retryStart)); stop {
-				switch reason {
-				case metrics.ReasonNotLive:
-					l.Infof("直播已下线，停止恢复")
-				case metrics.ReasonRetryTimeout:
-					l.Infof("断流恢复窗口已结束（%d 秒），停止恢复", r.cfg.MaxRetrySeconds)
-				case metrics.ReasonMaxAttempts:
-					l.Infof("已达到最大恢复次数（%d），不再恢复", r.cfg.MaxRecoveryAttempts)
-				}
+			if reason, stop := r.recoveryStopReason(err, attempt, time.Since(windowStart)); stop {
+				r.logRecoveryStop(l, reason)
 				r.giveUpRecover(roomId, info, reason)
 				return
 			}
@@ -665,7 +749,6 @@ func (r *Service) recover(roomId int) {
 			timer := time.NewTimer(nextSleep)
 			select {
 			case <-timer.C:
-				attempt++
 				continue
 			case <-info.ctx.Done():
 				l.Infof("录制任务已停止，终止恢复流程")
