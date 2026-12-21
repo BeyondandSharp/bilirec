@@ -8,6 +8,11 @@ import (
 	"github.com/bilirec/bilirec/pkg/hls"
 )
 
+// MAX_TRUN_SAMPLES 是单个 trun 允许的最大样本数。正常分片只有数十至数百帧；
+// 设上限是为了拒绝 0xFFFFFFFF 之类的畸形 sample_count，避免长时间空转阻塞
+// 字幕解析（位于写盘/预览之后）。
+const MAX_TRUN_SAMPLES = 1_000_000
+
 // fmp4State 在 init 段（ftyp/moov）解析后保存视频轨 ID、各轨 timescale、codec，供后续 moof 使用。
 type fmp4State struct {
 	VideoTrackID    uint32
@@ -511,11 +516,14 @@ func tfdtValue(data []byte, start, end int) uint64 {
 
 // parseTrun 按 trun flags 读每个 sample 的 duration/size/cto，从 mdat 切出 AVCC NAL 并算 PTS（毫秒）。
 func parseTrun(data []byte, start, end int, base uint64, st *fmp4State, trackID uint32, mdat []byte, moofStart, mdatPayloadStart int, defDur uint32, hasDefDur bool, defSize uint32, hasDefSize bool) []accessUnit {
-	if end-start < 8 {
+	if start < 0 || end > len(data) || end-start < 8 {
 		return nil
 	}
 	flags := uint32(data[start+1])<<16 | uint32(data[start+2])<<8 | uint32(data[start+3])
-	sampleCount := int(binary.BigEndian.Uint32(data[start+4 : start+8]))
+	sampleCount := binary.BigEndian.Uint32(data[start+4 : start+8])
+	if sampleCount > MAX_TRUN_SAMPLES {
+		return nil
+	}
 	off := start + 8
 	var dataOffset int32
 	if flags&0x1 != 0 {
@@ -525,9 +533,23 @@ func parseTrun(data []byte, start, end int, base uint64, st *fmp4State, trackID 
 		dataOffset = int32(binary.BigEndian.Uint32(data[off : off+4]))
 		off += 4
 	}
-	firstSampleFlagsPresent := flags&0x4 != 0
-	if firstSampleFlagsPresent {
+	if flags&0x4 != 0 { // first_sample_flags
+		if off+4 > end {
+			return nil
+		}
 		off += 4
+	}
+	perSampleEntry := 0
+	for _, bit := range []uint32{0x100, 0x200, 0x400, 0x800} {
+		if flags&bit != 0 {
+			perSampleEntry += 4
+		}
+	}
+	// 先校验每样本表长度：count * entry 可能超出 trun box 或溢出（uint32/int），
+	// 越界/溢出的畸形 trun 直接判无效，不再进入逐样本循环。
+	tableBytes := uint64(sampleCount) * uint64(perSampleEntry)
+	if tableBytes > uint64(end-off) {
+		return nil
 	}
 	ts := st.timescaleForTrack(trackID)
 	abs := moofStart + int(dataOffset)
@@ -537,12 +559,9 @@ func parseTrun(data []byte, start, end int, base uint64, st *fmp4State, trackID 
 	cursor := abs - mdatPayloadStart
 	var out []accessUnit
 	pts := base
-	for i := 0; i < sampleCount && off < end; i++ {
+	for i := uint32(0); i < sampleCount; i++ {
 		var dur uint32
 		if flags&0x100 != 0 {
-			if off+4 > end {
-				break
-			}
 			dur = binary.BigEndian.Uint32(data[off : off+4])
 			off += 4
 		} else if hasDefDur {
@@ -552,9 +571,6 @@ func parseTrun(data []byte, start, end int, base uint64, st *fmp4State, trackID 
 		}
 		var sampleSize uint32
 		if flags&0x200 != 0 {
-			if off+4 > end {
-				break
-			}
 			sampleSize = binary.BigEndian.Uint32(data[off : off+4])
 			off += 4
 		} else if hasDefSize {
@@ -567,9 +583,6 @@ func parseTrun(data []byte, start, end int, base uint64, st *fmp4State, trackID 
 		}
 		var cto int32
 		if flags&0x800 != 0 {
-			if off+4 > end {
-				break
-			}
 			cto = int32(binary.BigEndian.Uint32(data[off : off+4]))
 			off += 4
 		}
@@ -583,6 +596,12 @@ func parseTrun(data []byte, start, end int, base uint64, st *fmp4State, trackID 
 			sampleSize = uint32(len(mdat) - cursor)
 		}
 		if sampleSize == 0 {
+			// 没有 per-sample sample_size 时，sampleSize 是默认值/trex 常量；
+			// cursor 也不推进，继续循环只会空转并产出空结果，直接退出。
+			// （若 trun 带 per-sample size，后续样本可能非零，不能提前退出。）
+			if flags&0x200 == 0 {
+				break
+			}
 			pts += uint64(dur)
 			continue
 		}

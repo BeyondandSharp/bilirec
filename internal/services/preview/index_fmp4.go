@@ -2,9 +2,15 @@ package preview
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/bilirec/bilirec/pkg/hls"
 )
+
+// MAX_TRUN_SAMPLES 是单个 trun 允许的最大样本数。正常分片只有数十至数百帧；
+// 设上限是为了拒绝 0xFFFFFFFF 之类的畸形 sample_count，避免按外部计数循环
+// 或做无界表长度计算。
+const MAX_TRUN_SAMPLES = 1_000_000
 
 // fmp4IndexParser incrementally indexes fMP4 (fragmented MP4) tap bytes.
 type fmp4IndexParser struct {
@@ -438,7 +444,7 @@ func (p *fmp4IndexParser) processMoof(box []byte, boxStart int64) {
 	edgeTicks := base
 	trexSampleDur, haveTrexDur := p.trexDur[selected.trackID]
 	if duration, okDur := fmp4SamplesDurationTicks(box, selected, trexSampleDur, haveTrexDur); okDur {
-		edgeTicks = base + duration
+		edgeTicks = saturatingAdd(base, duration)
 	}
 	edgeSec := float64(int64(edgeTicks)-int64(p.firstTicks)) / float64(timescale)
 	p.idx.observeMediaLocked(edgeSec)
@@ -515,61 +521,81 @@ func parseFMP4Traf(data []byte, start, end int) fmp4TrafInfo {
 	return info
 }
 
+// fmp4TrunHeader is the validated geometry of a traf's first trun box.
+type fmp4TrunHeader struct {
+	flags       uint32
+	sampleCount uint32
+	tableStart  int
+	tableEntry  int // per-sample entry size in bytes (0 with no per-sample fields)
+}
+
+// parseFMP4TrunHeader validates the trun full-box header and the per-sample
+// table extent before any per-sample field is read. A truncated header, an
+// over-limit sample_count, or a table that would run past the box is treated
+// as a malformed trun (ok=false). The table multiplication is done in uint64
+// so an untrusted count cannot overflow it.
+func parseFMP4TrunHeader(data []byte, info fmp4TrafInfo) (fmp4TrunHeader, bool) {
+	if !info.haveTrun || info.trunStart < 0 || info.trunEnd > len(data) || info.trunEnd-info.trunStart < 8 {
+		return fmp4TrunHeader{}, false
+	}
+	start, end := info.trunStart, info.trunEnd
+	flags := binary.BigEndian.Uint32(data[start:start+4]) & 0xFFFFFF
+	count := binary.BigEndian.Uint32(data[start+4 : start+8])
+	if count > MAX_TRUN_SAMPLES {
+		return fmp4TrunHeader{}, false
+	}
+	off := start + 8
+	if flags&0x1 != 0 { // data_offset
+		off += 4
+	}
+	if flags&0x4 != 0 { // first_sample_flags
+		off += 4
+	}
+	if off > end {
+		return fmp4TrunHeader{}, false
+	}
+	entry := 0
+	for _, bit := range []uint32{0x100, 0x200, 0x400, 0x800} {
+		if flags&bit != 0 {
+			entry += 4
+		}
+	}
+	tableBytes := uint64(count) * uint64(entry)
+	if tableBytes > uint64(end-off) {
+		return fmp4TrunHeader{}, false
+	}
+	return fmp4TrunHeader{flags: flags, sampleCount: count, tableStart: off, tableEntry: entry}, true
+}
+
 // fmp4SamplesDurationTicks returns the total duration (in track timescale ticks)
 // of all samples in the selected traf's first trun. ok is false when durations
 // cannot be determined from trun per-sample durations, tfhd defaults or trex
-// defaults.
+// defaults, or when the trun is malformed.
 func fmp4SamplesDurationTicks(data []byte, info fmp4TrafInfo, trexDur uint32, haveTrexDur bool) (uint64, bool) {
-	if !info.haveTrun || info.trunEnd-info.trunStart < 8 {
+	trun, ok := parseFMP4TrunHeader(data, info)
+	if !ok || trun.sampleCount == 0 {
 		return 0, false
 	}
-	start, end := info.trunStart, info.trunEnd
-	trunFlags := binary.BigEndian.Uint32(data[start:start+4]) & 0xFFFFFF
-	sampleCount := binary.BigEndian.Uint32(data[start+4 : start+8])
-	if sampleCount == 0 {
-		return 0, false
-	}
-	off := start + 8
-	if trunFlags&0x1 != 0 { // data_offset
-		off += 4
-	}
-	if trunFlags&0x4 != 0 { // first_sample_flags
-		off += 4
-	}
-	perSampleDur := trunFlags&0x100 != 0
+	perSampleDur := trun.flags&0x100 != 0
 	if !perSampleDur && !info.haveDefaultDuration && !haveTrexDur {
 		return 0, false
 	}
-	perSampleSize := trunFlags&0x200 != 0
-	perSampleFlags := trunFlags&0x400 != 0
-	perSampleCTO := trunFlags&0x800 != 0
+	if !perSampleDur {
+		// Every sample contributes the same default duration; no need to walk
+		// the table (which may be absent entirely).
+		defaultDur := uint64(trexDur)
+		if info.haveDefaultDuration {
+			defaultDur = uint64(info.defaultDuration)
+		}
+		return saturatingMul(uint64(trun.sampleCount), defaultDur), true
+	}
+	// The table extent was validated above, so each per-sample duration read
+	// stays inside the box and the offset advances on every iteration.
+	off := trun.tableStart
 	var total uint64
-	for i := uint32(0); i < sampleCount; i++ {
-		var dur uint32
-		if perSampleDur {
-			if off+4 > end {
-				return 0, false
-			}
-			dur = binary.BigEndian.Uint32(data[off : off+4])
-			off += 4
-		} else if info.haveDefaultDuration {
-			dur = info.defaultDuration
-		} else {
-			dur = trexDur
-		}
-		if perSampleSize {
-			off += 4
-		}
-		if perSampleFlags {
-			off += 4
-		}
-		if perSampleCTO {
-			off += 4
-		}
-		if off > end {
-			return 0, false
-		}
-		total += uint64(dur)
+	for i := uint32(0); i < trun.sampleCount; i++ {
+		total = saturatingAdd(total, uint64(binary.BigEndian.Uint32(data[off:off+4])))
+		off += trun.tableEntry
 	}
 	return total, true
 }
@@ -577,35 +603,29 @@ func fmp4SamplesDurationTicks(data []byte, info fmp4TrafInfo, trexDur uint32, ha
 // fmp4FirstSampleFlags resolves the sample flags of the first sample following
 // the ISO BMFF precedence: trun first_sample_flags > trun per-sample
 // sample_flags > tfhd default_sample_flags > trex default_sample_flags.
-// haveFlags is false when no source specifies flags ("cannot determine").
+// haveFlags is false when no source specifies flags ("cannot determine") or
+// when the trun is malformed.
 func fmp4FirstSampleFlags(data []byte, info fmp4TrafInfo, trexDefault uint32, haveTrex bool) (flags uint32, haveFlags bool) {
 	if info.haveTrun && info.trunEnd-info.trunStart >= 8 {
-		start, end := info.trunStart, info.trunEnd
-		trunFlags := binary.BigEndian.Uint32(data[start:start+4]) & 0xFFFFFF
-		sampleCount := binary.BigEndian.Uint32(data[start+4 : start+8])
-		if sampleCount == 0 {
+		trun, ok := parseFMP4TrunHeader(data, info)
+		if !ok || trun.sampleCount == 0 {
 			return 0, false
 		}
-		off := start + 8
-		if trunFlags&0x1 != 0 { // data_offset
-			off += 4
-		}
-		if trunFlags&0x4 != 0 { // first_sample_flags
-			if off+4 > end {
-				return 0, false
+		if trun.flags&0x4 != 0 { // first_sample_flags
+			off := info.trunStart + 8
+			if trun.flags&0x1 != 0 { // data_offset precedes it
+				off += 4
 			}
 			return binary.BigEndian.Uint32(data[off : off+4]), true
 		}
-		if trunFlags&0x100 != 0 { // sample_duration of first sample
+		off := trun.tableStart
+		if trun.flags&0x100 != 0 { // sample_duration of first sample
 			off += 4
 		}
-		if trunFlags&0x200 != 0 { // sample_size of first sample
+		if trun.flags&0x200 != 0 { // sample_size of first sample
 			off += 4
 		}
-		if trunFlags&0x400 != 0 { // sample_flags of first sample
-			if off+4 > end {
-				return 0, false
-			}
+		if trun.flags&0x400 != 0 { // sample_flags of first sample
 			return binary.BigEndian.Uint32(data[off : off+4]), true
 		}
 	}
@@ -616,6 +636,23 @@ func fmp4FirstSampleFlags(data []byte, info fmp4TrafInfo, trexDefault uint32, ha
 		return trexDefault, true
 	}
 	return 0, false
+}
+
+func saturatingAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func saturatingMul(a, b uint64) uint64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > math.MaxUint64/b {
+		return math.MaxUint64
+	}
+	return a * b
 }
 
 func (p *fmp4IndexParser) bootstrap(startOffset int64) []byte {

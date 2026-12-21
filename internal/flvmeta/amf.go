@@ -29,6 +29,11 @@ const (
 	amfLongString  = 0x0C
 )
 
+// maxStrictArrayPrealloc bounds the capacity reserved up front for an AMF0
+// strict array. The declared count comes from untrusted stream metadata; the
+// slice still grows as elements are actually parsed.
+const maxStrictArrayPrealloc = 1024
+
 var (
 	errShortAMF  = errors.New("flvmeta: truncated AMF data")
 	errAMFType   = errors.New("flvmeta: unsupported AMF type")
@@ -121,13 +126,23 @@ func (r *amfReader) readValue() (amfValue, error) {
 		if r.i+4 > len(r.b) {
 			return amfValue{}, errShortAMF
 		}
-		n := int(binary.BigEndian.Uint32(r.b[r.i : r.i+4]))
+		count := uint64(binary.BigEndian.Uint32(r.b[r.i : r.i+4]))
 		r.i += 4
-		if n < 0 {
+		// Every AMF0 value starts with at least a one-byte type marker, so a
+		// count larger than the remaining input cannot be satisfied. Check it
+		// in uint64 before allocating so a hostile count (0xFFFFFFFF) cannot
+		// trigger a multi-GB preallocation or rely on int width.
+		if count > uint64(len(r.b)-r.i) {
 			return amfValue{}, errShortAMF
 		}
-		values := make([]amfValue, 0, n)
-		for k := 0; k < n; k++ {
+		prealloc := count
+		if prealloc > maxStrictArrayPrealloc {
+			prealloc = maxStrictArrayPrealloc
+		}
+		values := make([]amfValue, 0, int(prealloc))
+		// Any malformed element fails the whole value; no partial array is
+		// returned to the caller.
+		for k := uint64(0); k < count; k++ {
 			v, err := r.readValue()
 			if err != nil {
 				return amfValue{}, err
