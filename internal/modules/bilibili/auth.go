@@ -156,16 +156,35 @@ func (c *Client) refreshCookiesPeriodically(ctx context.Context, interval time.D
 }
 
 func (c *Client) syncCookies() {
-	mainCookies := c.GetCookies()
-	// 更新或添加 cookies 到 liveClient
-	go syncCookieToClient(c.liveClient, mainCookies)
-	// 同样处理 liveStreamClient
-	go syncCookieToClient(c.liveStreamClient, mainCookies)
+	// Synchronous on purpose: login/Load/refresh complete the liveClient sync
+	// before their caller (and its auth slot / credential lock) is released, so
+	// a logout can never race a stale background write. Only liveClient (main
+	// API + danmaku) receives account cookies; the media clients
+	// (liveStreamClient and the HLS playlist/segment clients) must stay
+	// cookie-free so redirects to third-party CDNs cannot leak SESSDATA
+	// (biliup df441ea).
+	c.cookieMu.Lock()
+	defer c.cookieMu.Unlock()
+
+	var mainCookies []*http.Cookie
+	if c.Client != nil && c.Resty() != nil {
+		mainCookies = append([]*http.Cookie(nil), c.GetCookies()...)
+	}
+	if c.liveClient != nil {
+		syncCookieToClient(c.liveClient, mainCookies)
+	}
 }
 
 // stripAuthCookies keeps only device-identifying cookies and drops login cookies everywhere.
 // It is the shared primitive behind logout and a refresh that lands after a logout.
 func (c *Client) stripAuthCookies() {
+	c.cookieMu.Lock()
+	defer c.cookieMu.Unlock()
+	c.stripAuthCookiesLocked()
+}
+
+// stripAuthCookiesLocked implements stripAuthCookies; the caller must hold cookieMu.
+func (c *Client) stripAuthCookiesLocked() {
 	var keep []*http.Cookie
 	if c.Client != nil && c.Resty() != nil {
 		for _, cookie := range c.GetCookies() {
@@ -185,14 +204,19 @@ func (c *Client) stripAuthCookies() {
 	if c.wbi != nil {
 		c.wbi.WithCookies(clone())
 	}
+	// liveClient still talks to the main API and the danmaku server, so it keeps
+	// the anonymous device cookies. Media clients hold no cookies at all: they
+	// never sync account cookies and logout clears any leftovers.
+	if c.liveClient != nil {
+		c.liveClient.Cookies = clone()
+	}
 	for _, client := range []*resty.Client{
-		c.liveClient,
 		c.liveStreamClient,
 		c.liveHlsPlaylistClient,
 		c.liveHlsSegmentClient,
 	} {
-		if client != nil {
-			client.Cookies = clone()
+		if client != nil && len(client.Cookies) > 0 {
+			client.Cookies = nil
 		}
 	}
 }
@@ -220,6 +244,9 @@ func (c *Client) endAuth(op authOp) {
 	c.authOp.CompareAndSwap(uint32(op), uint32(authOpNone))
 }
 
+// syncCookieToClient upserts cookies into client. Callers on a Client must hold
+// cookieMu (see Client.syncCookies); the package-level function is kept for
+// tests and direct use with an otherwise unshared client.
 func syncCookieToClient(client *resty.Client, cookies []*http.Cookie) {
 	for _, mainCookie := range cookies {
 		found := false

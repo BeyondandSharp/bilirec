@@ -9,6 +9,11 @@ import (
 // GetLiveHlsPlaylistClient returns a lazy-initialized client for fetching m3u8 playlists.
 // Uses a moderate timeout (5s) for mobile-network resilience.
 // The client is cached and reused for connection keep-alive.
+//
+// The client intentionally carries no cookies: HLS playlist requests go to
+// stream CDNs and may redirect to other hosts, so account cookies must never be
+// attached (biliup df441ea). The request still sends the Referer/User-Agent
+// headers configured by configureLiveClient.
 func (c *Client) GetLiveHlsPlaylistClient() *resty.Client {
 	c.hlsPlaylistClientOnce.Do(func() {
 		c.liveHlsPlaylistClient = configureLiveClient(
@@ -17,8 +22,6 @@ func (c *Client) GetLiveHlsPlaylistClient() *resty.Client {
 				SetTimeout(5*time.Second),
 			"application/vnd.apple.mpegurl, application/x-mpegURL, */*",
 		)
-		syncCookieToClient(c.liveHlsPlaylistClient, c.GetCookies())
-		ensureBuvid3Cookie(c.liveHlsPlaylistClient)
 	})
 	return c.liveHlsPlaylistClient
 }
@@ -26,6 +29,8 @@ func (c *Client) GetLiveHlsPlaylistClient() *resty.Client {
 // GetLiveHlsSegmentClient returns a lazy-initialized client for fetching segments and maps.
 // Uses a longer timeout (20s) to accommodate segment download latency.
 // The client is cached and reused for connection keep-alive.
+//
+// Like the playlist client it is cookie-free; see GetLiveHlsPlaylistClient.
 func (c *Client) GetLiveHlsSegmentClient() *resty.Client {
 	c.hlsSegmentClientOnce.Do(func() {
 		c.liveHlsSegmentClient = configureLiveClient(
@@ -34,8 +39,6 @@ func (c *Client) GetLiveHlsSegmentClient() *resty.Client {
 				SetTimeout(20*time.Second),
 			"*/*",
 		)
-		syncCookieToClient(c.liveHlsSegmentClient, c.GetCookies())
-		ensureBuvid3Cookie(c.liveHlsSegmentClient)
 	})
 	return c.liveHlsSegmentClient
 }

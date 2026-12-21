@@ -61,6 +61,14 @@ type Client struct {
 	credMu    sync.Mutex
 	credEpoch atomic.Uint64
 
+	// cookieMu serializes writes to the per-client resty cookie slices
+	// (syncCookieToClient / stripAuthCookies / ensureBuvid3Cookie) and the
+	// snapshot reads in the danmaku identity path. resty itself iterates
+	// Client.Cookies without a lock while building a request, so this mutex
+	// cannot eliminate every race with an in-flight request; it does serialize
+	// all writes we control and keeps the account cookie confined to liveClient.
+	cookieMu sync.Mutex
+
 	// cn01ProbeTimeout overrides the cn-gotcha01 range probe timeout
 	// (default defaultStreamProbeTimeout). Exposed for tests; 0 means default.
 	cn01ProbeTimeout time.Duration
@@ -169,6 +177,8 @@ func configureLiveClient(client *resty.Client, accept string) *resty.Client {
 		SetHeader("User-Agent", liveUserAgent)
 }
 
+// ensureBuvid3Cookie appends a generated buvid3 to client when missing.
+// Callers that mutate a shared Client must hold Client.cookieMu.
 func ensureBuvid3Cookie(client *resty.Client) {
 	for _, cookie := range client.Cookies {
 		if cookie.Name == "buvid3" && cookie.Value != "" {

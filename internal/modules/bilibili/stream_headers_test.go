@@ -9,9 +9,9 @@ import (
 	bili "github.com/CuteReimu/bilibili/v2"
 )
 
-func TestStreamRequestHeaders(t *testing.T) {
+func TestStreamRequestHeadersNeverCarryCookies(t *testing.T) {
 	client := &Client{Client: bili.New()}
-	client.SetCookiesString("SESSDATA=abc123; Path=/; Domain=.bilibili.com\nbuvid3=xyz; Path=/")
+	client.SetCookiesString("SESSDATA=secret-sess; Path=/; Domain=.bilibili.com\nDedeUserID=42; Path=/\nbuvid3=xyz; Path=/")
 
 	headers := client.StreamRequestHeaders()
 
@@ -24,30 +24,44 @@ func TestStreamRequestHeaders(t *testing.T) {
 	if got := headers["Origin"]; got != liveOrigin {
 		t.Fatalf("Origin = %q, want %q", got, liveOrigin)
 	}
-	cookie := headers["Cookie"]
-	if cookie != "SESSDATA=abc123; buvid3=xyz" {
-		t.Fatalf("Cookie = %q, want %q", cookie, "SESSDATA=abc123; buvid3=xyz")
-	}
-	if strings.Contains(cookie, "Path=") || strings.Contains(cookie, "Domain=") {
-		t.Fatalf("Cookie header must not contain cookie attributes: %q", cookie)
-	}
-}
-
-func TestStreamRequestHeadersWithoutCookies(t *testing.T) {
-	client := &Client{Client: bili.New()}
-	headers := client.StreamRequestHeaders()
-	if _, ok := headers["Cookie"]; ok {
-		t.Fatalf("expected no Cookie header without cookies, got %q", headers["Cookie"])
+	if cookie, ok := headers["Cookie"]; ok {
+		t.Fatalf("stream headers must not carry Cookie, got %q", cookie)
 	}
 	if len(headers) != 3 {
-		t.Fatalf("expected 3 headers, got %v", headers)
+		t.Fatalf("expected only the 3 non-cookie headers, got %v", headers)
+	}
+	for key, value := range headers {
+		if strings.Contains(value, "secret-sess") || strings.Contains(value, "DedeUserID") {
+			t.Fatalf("header %q leaked account cookie: %q", key, value)
+		}
 	}
 }
 
-func TestStreamCookieHeaderTrimsAttributes(t *testing.T) {
-	client := &Client{Client: bili.New()}
-	client.SetCookiesString("a=1; Path=/\n\n b=2 ")
-	if got := client.streamCookieHeader(); got != "a=1; b=2" {
-		t.Fatalf("streamCookieHeader = %q, want %q", got, "a=1; b=2")
+func TestStreamRequestHeadersAfterCookieSyncStillCookieFree(t *testing.T) {
+	client := newCookieIsolationClient(t)
+	client.syncCookies()
+
+	headers := client.StreamRequestHeaders()
+	if _, ok := headers["Cookie"]; ok {
+		t.Fatalf("expected no Cookie header after cookie sync, got %q", headers["Cookie"])
+	}
+	// The main API/danmaku client still has the account cookie; only media
+	// request headers are stripped of it.
+	if v := findCookieValue(client.liveClient.Cookies, "SESSDATA"); v != "secret-sess" {
+		t.Fatalf("liveClient SESSDATA = %q, want account cookie", v)
+	}
+}
+
+func TestStreamRequestHeadersNilClient(t *testing.T) {
+	var client *Client
+	headers := client.StreamRequestHeaders()
+	if len(headers) != 3 {
+		t.Fatalf("expected 3 headers from nil client, got %v", headers)
+	}
+	if _, ok := headers["Cookie"]; ok {
+		t.Fatalf("nil client must not produce Cookie header, got %q", headers["Cookie"])
+	}
+	if headers["User-Agent"] != liveUserAgent || headers["Referer"] != liveReferer || headers["Origin"] != liveOrigin {
+		t.Fatalf("unexpected nil-client headers: %v", headers)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	bili "github.com/CuteReimu/bilibili/v2"
@@ -270,4 +271,106 @@ func TestAuth_CommitRefresh_StaleEpochDiscardsWrite(t *testing.T) {
 	if data, err := os.ReadFile(cookiePath); err != nil || string(data) != "SESSDATA=abc" {
 		t.Fatalf("stale refresh should not rewrite cookie file, got %q err %v", string(data), err)
 	}
+}
+
+// newCookieIsolationClient builds a client with the main bili client, the live
+// API client and the native FLV stream client, plus account cookies on the main
+// client only (the pre-login state).
+func newCookieIsolationClient(t *testing.T) *Client {
+	t.Helper()
+	c := &Client{
+		Client:           bili.New(),
+		liveClient:       configureLiveClient(resty.New(), "application/json"),
+		liveStreamClient: configureLiveClient(resty.New(), "*/*"),
+	}
+	c.SetCookiesString("SESSDATA=secret-sess; Path=/\nDedeUserID=42; Path=/\nbuvid3=device; Path=/")
+	return c
+}
+
+func TestSyncCookiesOnlyUpdatesLiveClient(t *testing.T) {
+	c := newCookieIsolationClient(t)
+
+	// syncCookies must be synchronous: the live client is updated by the time
+	// the call returns (no background goroutine / no temporary identity gap).
+	c.syncCookies()
+
+	if v := findCookieValue(c.liveClient.Cookies, "SESSDATA"); v != "secret-sess" {
+		t.Fatalf("liveClient SESSDATA = %q, want %q", v, "secret-sess")
+	}
+	if v := findCookieValue(c.liveClient.Cookies, "DedeUserID"); v != "42" {
+		t.Fatalf("liveClient DedeUserID = %q, want %q", v, "42")
+	}
+	if v := findCookieValue(c.liveClient.Cookies, "buvid3"); v != "device" {
+		t.Fatalf("liveClient buvid3 = %q, want %q", v, "device")
+	}
+
+	playlist := c.GetLiveHlsPlaylistClient()
+	segment := c.GetLiveHlsSegmentClient()
+	mediaClients := map[string][]*http.Cookie{
+		"liveStreamClient":  c.liveStreamClient.Cookies,
+		"hlsPlaylistClient": playlist.Cookies,
+		"hlsSegmentClient":  segment.Cookies,
+	}
+	for name, cookies := range mediaClients {
+		if len(cookies) != 0 {
+			t.Fatalf("%s must not receive cookies, got %v", name, cookies)
+		}
+	}
+}
+
+func TestStripAuthCookiesClearsLoginCookiesEverywhere(t *testing.T) {
+	c := newCookieIsolationClient(t)
+	c.syncCookies()
+
+	playlist := c.GetLiveHlsPlaylistClient()
+	segment := c.GetLiveHlsSegmentClient()
+	// Simulate cookies leaked/present before the fix: logout must clean them.
+	c.liveStreamClient.Cookies = []*http.Cookie{{Name: "SESSDATA", Value: "leak"}}
+	playlist.Cookies = []*http.Cookie{{Name: "SESSDATA", Value: "leak"}}
+	segment.Cookies = []*http.Cookie{{Name: "SESSDATA", Value: "leak"}}
+
+	c.stripAuthCookies()
+
+	if v := findCookieValue(c.Resty().Cookies, "SESSDATA"); v != "" {
+		t.Fatalf("main SESSDATA should be stripped, got %q", v)
+	}
+	if v := findCookieValue(c.Resty().Cookies, "buvid3"); v != "device" {
+		t.Fatalf("main buvid3 should be kept, got %q", v)
+	}
+	if v := findCookieValue(c.liveClient.Cookies, "SESSDATA"); v != "" {
+		t.Fatalf("liveClient SESSDATA should be stripped, got %q", v)
+	}
+	if v := findCookieValue(c.liveClient.Cookies, "DedeUserID"); v != "" {
+		t.Fatalf("liveClient DedeUserID should be stripped, got %q", v)
+	}
+	if v := findCookieValue(c.liveClient.Cookies, "buvid3"); v != "device" {
+		t.Fatalf("liveClient buvid3 should be kept, got %q", v)
+	}
+	for name, cookies := range map[string][]*http.Cookie{
+		"liveStreamClient":  c.liveStreamClient.Cookies,
+		"hlsPlaylistClient": playlist.Cookies,
+		"hlsSegmentClient":  segment.Cookies,
+	} {
+		if len(cookies) != 0 {
+			t.Fatalf("%s must be cookie-free after logout, got %v", name, cookies)
+		}
+	}
+}
+
+func TestSyncCookiesAndStripAuthCookiesAreSerialized(t *testing.T) {
+	c := newCookieIsolationClient(t)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c.syncCookies()
+		}()
+		go func() {
+			defer wg.Done()
+			c.stripAuthCookies()
+		}()
+	}
+	wg.Wait()
 }
