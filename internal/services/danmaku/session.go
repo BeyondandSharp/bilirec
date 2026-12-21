@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,18 @@ const (
 	giftEventType      = "gift"
 	guardEventType     = "guard"
 	rawEventType       = "raw"
+
+	// The built-in danmaku entry used when the API host list is empty or all
+	// candidates fail. It mirrors bilibili.GetDanmuInfo's fallback (same host
+	// and wss port) so anonymous recording keeps working.
+	defaultDanmakuHost    = "broadcastlv.chat.bilibili.com"
+	defaultDanmakuWssPort = 443
+
+	// superChatDedupCapacity bounds the per-session SC id table. Bilibili may
+	// deliver the same SC on both SUPER_CHAT_MESSAGE and
+	// SUPER_CHAT_MESSAGE_JP; keeping only the most recent ids avoids unbounded
+	// memory growth in long recordings.
+	superChatDedupCapacity = 1024
 )
 
 // rotateRequest asks the writer goroutine to finalize the current danmaku file
@@ -67,6 +80,10 @@ type session struct {
 	writer    *pipeline.Pipe[[]byte]
 	curPath   string
 	writerCtx context.Context
+
+	// superChatSeen deduplicates Super Chat events delivered under both the
+	// ordinary and JP command names (biliup 98370ec). Zero value is usable.
+	superChatSeen superChatDedup
 }
 
 func newSession(roomID int, meta RoomMeta, svc *Service, enc FormatEncoder, recCtx context.Context, options SessionOptions) *session {
@@ -152,26 +169,91 @@ func (s *session) runOnce() error {
 	}
 	uid, buvid := s.svc.bilic.DanmakuIdentity()
 
-	// Like BililiveRecorder, use the first candidate host; the reconnect loop
-	// refetches a fresh host list on every cycle.
-	host := info.HostList[0]
-
+	// Try every candidate in API order; the reconnect loop refetches a fresh
+	// host list on every cycle (biliup e3bb8a1).
+	hosts := danmakuHostCandidates(info.HostList)
 	s.svc.metrics.DanmakuConnectionActive(s.roomID, true)
-	err = s.connect(protocolRoomID, uid, buvid, host, info.Token, s.transport)
-	if err != nil && s.transport == "auto" && isDialOrTLSError(err) {
-		// docs/FEATURES-V2.md §4: auto = wss with one ws fallback on TLS/dial
-		// errors. The next reconnect cycle goes back to wss (fresh attempt).
-		log.Warnf("房间 %d 弹幕 wss 连接失败（%v），尝试一次明文 ws 回退", s.roomID, err)
-		return s.connect(protocolRoomID, uid, buvid, host, info.Token, "ws")
+	return s.connectHosts(hosts, func(host bilibili.DanmuInfoHost, transport string) error {
+		return s.connect(protocolRoomID, uid, buvid, host, info.Token, transport)
+	})
+}
+
+// danmakuHostCandidates validates the API host list and returns the servers to
+// try in order. Empty/blank hosts are skipped. A missing or out-of-range
+// wss_port falls back to the standard wss port because livews dials
+// wss://<host>:<wss_port> outside explicit ws mode, and GetDanmuInfo's own
+// fallback also uses port 443.
+// The built-in broadcast host is appended as a last resort when absent, like
+// biliup's getDanmuInfo fallback; anonymous sessions therefore keep using it.
+func danmakuHostCandidates(hosts []bilibili.DanmuInfoHost) []bilibili.DanmuInfoHost {
+	candidates := make([]bilibili.DanmuInfoHost, 0, len(hosts)+1)
+	hasDefault := false
+	for _, h := range hosts {
+		host := strings.TrimSpace(h.Host)
+		if host == "" {
+			continue
+		}
+		port := h.WssPort
+		if port <= 0 || port > 65535 {
+			port = defaultDanmakuWssPort
+		}
+		candidate := bilibili.DanmuInfoHost{Host: host, WssPort: port}
+		if candidate.Host == defaultDanmakuHost && candidate.WssPort == defaultDanmakuWssPort {
+			hasDefault = true
+		}
+		candidates = append(candidates, candidate)
 	}
-	return err
+	if !hasDefault {
+		candidates = append(candidates, bilibili.DanmuInfoHost{
+			Host:    defaultDanmakuHost,
+			WssPort: defaultDanmakuWssPort,
+		})
+	}
+	return candidates
+}
+
+// danmakuDialFunc connects to one candidate with the requested transport.
+// runOnce wires it to the real websocket client; tests inject fakes.
+type danmakuDialFunc func(host bilibili.DanmuInfoHost, transport string) error
+
+// connectHosts tries each candidate in order. Under the "auto" transport each
+// host keeps its existing one-shot wss -> plaintext ws fallback on TLS/dial
+// errors (docs/FEATURES-V2.md §4); if every candidate fails the last error is
+// returned so the supervisor reconnects with a refreshed host list.
+func (s *session) connectHosts(hosts []bilibili.DanmuInfoHost, dial danmakuDialFunc) error {
+	var lastErr error
+	for i, host := range hosts {
+		err := dial(host, s.transport)
+		if err != nil && s.transport == "auto" && isDialOrTLSError(err) {
+			log.Warnf("房间 %d 弹幕 wss 连接失败（%s:%d，%v），尝试一次明文 ws 回退", s.roomID, host.Host, host.WssPort, err)
+			err = dial(host, "ws")
+		}
+		if err == nil {
+			if i > 0 {
+				log.Infof("房间 %d 弹幕已切换到候选服务器 %s:%d", s.roomID, host.Host, host.WssPort)
+			}
+			return nil
+		}
+		lastErr = err
+		if i+1 < len(hosts) {
+			log.Warnf("房间 %d 弹幕候选服务器 %s:%d 连接失败（%d/%d）：%v", s.roomID, host.Host, host.WssPort, i+1, len(hosts), err)
+		}
+	}
+	if lastErr == nil {
+		return fmt.Errorf("没有可用的弹幕服务器候选")
+	}
+	return lastErr
 }
 
 // connect dials the danmaku websocket with the given transport and runs it.
 func (s *session) connect(protocolRoomID, uid int, buvid string, host bilibili.DanmuInfoHost, token, transport string) error {
 	client := bilibili.NewLiveMessageClient(protocolRoomID, uid, buvid)
 	client.HandleFunc("DANMU_MSG", s.handleDanmaku)
-	client.HandleFunc("SUPER_CHAT_MESSAGE", s.handleSuperChat)
+	// JP Super Chats use the same data shape/id as ordinary ones; recording
+	// both through one handler lets superChatSeen drop cross-command copies.
+	for _, cmd := range superChatCommands {
+		client.HandleFunc(cmd, s.handleSuperChat)
+	}
 	client.HandleFunc("SEND_GIFT", s.handleGift)
 	client.HandleFunc("SEND_GIFT_V2", s.handleGiftV2)
 	client.HandleFunc("GUARD_BUY", s.handleGuard)
@@ -181,6 +263,10 @@ func (s *session) connect(protocolRoomID, uid int, buvid string, host bilibili.D
 	client.SetTransport(transport)
 	return client.Run(s.ctx, host, token)
 }
+
+// superChatCommands lists the websocket commands carrying the same Super Chat
+// data (biliup 98370ec registers both).
+var superChatCommands = [...]string{"SUPER_CHAT_MESSAGE", "SUPER_CHAT_MESSAGE_JP"}
 
 // isDialOrTLSError classifies connection-level failures for the auto
 // wss->ws fallback. The websocket client wraps dial errors with %v, so
@@ -220,13 +306,54 @@ func (s *session) handleSuperChat(raw []byte) {
 	e, err := parseSuperChat(raw)
 	if err != nil {
 		s.svc.metrics.DanmakuParseError(s.roomID, superChatEventType)
-		log.Warnf("房间 %d SUPER_CHAT_MESSAGE 解析失败：%v", s.roomID, err)
+		log.Warnf("房间 %d SUPER_CHAT_MESSAGE(_JP) 解析失败：%v", s.roomID, err)
+		return
+	}
+	// The same Super Chat can arrive as SUPER_CHAT_MESSAGE and
+	// SUPER_CHAT_MESSAGE_JP (biliup 98370ec); record each data.id once.
+	if !s.superChatSeen.markIfNew(e.ID) {
 		return
 	}
 	s.svc.metrics.DanmakuMessageReceived(s.roomID, superChatEventType)
 	s.enqueue(func(buf []byte, ts string) []byte {
 		return s.encoder.AppendSuperChat(buf, e, ts)
 	}, superChatEventType)
+}
+
+// superChatDedup remembers the most recent Super Chat ids with a bounded FIFO
+// ring. Zero value is ready to use. A missing id (0) cannot be safely
+// deduplicated and is always recorded, matching the reference implementation.
+type superChatDedup struct {
+	mu   sync.Mutex
+	seen map[int64]struct{}
+	ring [superChatDedupCapacity]int64
+	next int
+	n    int
+}
+
+// markIfNew reports whether id should be recorded; false means it was already
+// seen within the retained window.
+func (d *superChatDedup) markIfNew(id int64) bool {
+	if id == 0 {
+		return true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.seen == nil {
+		d.seen = make(map[int64]struct{})
+	}
+	if _, ok := d.seen[id]; ok {
+		return false
+	}
+	if d.n == len(d.ring) {
+		delete(d.seen, d.ring[d.next])
+	} else {
+		d.n++
+	}
+	d.ring[d.next] = id
+	d.next = (d.next + 1) % len(d.ring)
+	d.seen[id] = struct{}{}
+	return true
 }
 
 func (s *session) handleGift(raw []byte) {

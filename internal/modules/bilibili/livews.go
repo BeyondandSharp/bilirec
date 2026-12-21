@@ -87,6 +87,13 @@ type LiveMessageClient struct {
 	connMu  sync.Mutex
 	conn    net.Conn
 
+	// errMu guards fatalErr, a connection-level protocol failure detected
+	// while dispatching (rejected enter response or a malformed frame header).
+	// Run returns it so the caller reconnects instead of waiting for the read
+	// timeout; biliup dfdcb96/e3bb8a1 have the same fail-fast policy.
+	errMu    sync.Mutex
+	fatalErr error
+
 	log logger.Logger
 }
 
@@ -213,6 +220,9 @@ func (c *LiveMessageClient) runAt(ctx context.Context, url string, token string)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if fatal := c.fatalError(); fatal != nil {
+				return fatal
+			}
 			return fmt.Errorf("弹幕 websocket 读取失败：%v", err)
 		}
 		for _, msg := range msgs {
@@ -229,6 +239,9 @@ func (c *LiveMessageClient) runAt(ctx context.Context, url string, token string)
 				continue
 			}
 			c.dispatch(msg.Payload)
+			if err := c.fatalError(); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -270,6 +283,29 @@ func (c *LiveMessageClient) closeConn() {
 	}
 }
 
+// recordFatalError stores the first connection-level protocol failure and
+// closes the underlying connection. Run surfaces this error to the caller.
+func (c *LiveMessageClient) recordFatalError(err error) {
+	if err == nil {
+		return
+	}
+	c.errMu.Lock()
+	first := c.fatalErr == nil
+	if first {
+		c.fatalErr = err
+	}
+	c.errMu.Unlock()
+	if first {
+		c.closeConn()
+	}
+}
+
+func (c *LiveMessageClient) fatalError() error {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	return c.fatalErr
+}
+
 func (c *LiveMessageClient) send(operation uint32, protover uint16, body []byte) error {
 	return c.sendRaw(encodePacket(operation, protover, body))
 }
@@ -287,16 +323,33 @@ func (c *LiveMessageClient) sendRaw(pkt []byte) error {
 
 // dispatch splits a websocket message payload into protocol packets. A
 // compressed packet expands into multiple concatenated sub-packets.
+//
+// The 16-byte bilibili frame header carries packLen (total packet length
+// including the header), headerLen (header length, 16 for the base protocol
+// and larger for extended headers), protover, operation and sequence. Malformed
+// lengths desynchronize the stream, so they fail the connection (biliup
+// dfdcb96/e3bb8a1) instead of being silently skipped.
 func (c *LiveMessageClient) dispatch(payload []byte) {
-	for len(payload) >= liveWSHeaderSize {
+	for len(payload) > 0 {
+		if c.fatalError() != nil {
+			return
+		}
+		if len(payload) < liveWSHeaderSize {
+			c.recordFatalError(fmt.Errorf("弹幕封包剩余 %d 字节不足协议头", len(payload)))
+			return
+		}
 		packLen := int(binary.BigEndian.Uint32(payload[0:4]))
-		if packLen < liveWSHeaderSize || packLen > len(payload) {
-			c.log.Warnf("弹幕封包长度异常（%d），丢弃剩余 %d 字节", packLen, len(payload))
+		headerLen := int(binary.BigEndian.Uint16(payload[4:6]))
+		if headerLen < liveWSHeaderSize || packLen < headerLen || packLen > len(payload) {
+			c.recordFatalError(fmt.Errorf("弹幕封包头部异常：packLen=%d headerLen=%d 剩余=%d", packLen, headerLen, len(payload)))
 			return
 		}
 		protover := binary.BigEndian.Uint16(payload[6:8])
 		operation := binary.BigEndian.Uint32(payload[8:12])
-		c.handlePacket(protover, operation, payload[liveWSHeaderSize:packLen])
+		c.handlePacket(protover, operation, payload[headerLen:packLen])
+		if c.fatalError() != nil {
+			return
+		}
 		payload = payload[packLen:]
 	}
 }
@@ -323,17 +376,37 @@ func (c *LiveMessageClient) handlePacket(protover uint16, operation uint32, body
 			c.dispatchMessage(body)
 		}
 	case opEnterResp:
-		var resp struct {
-			Code int `json:"code"`
+		code, err := parseEnterRespCode(body)
+		if err != nil {
+			c.recordFatalError(err)
+			return
 		}
-		if err := json.Unmarshal(body, &resp); err != nil {
-			c.log.Warnf("弹幕进房响应解析失败：%v", err)
-		} else if resp.Code != 0 {
-			c.log.Warnf("弹幕进房响应异常：%s", string(body))
+		if code != 0 {
+			// Do not log or wrap the response body: it is not needed for
+			// diagnostics and may echo sensitive account/session fields.
+			c.recordFatalError(fmt.Errorf("弹幕进房认证失败：code=%d", code))
 		}
 	case opHeartbeatResp:
 		// 4-byte popularity value, nothing to do
 	}
+}
+
+// parseEnterRespCode validates the op=8 enter response. Bilibili answers with
+// {"code":0} on success; a non-JSON body, a missing code field or a non-numeric
+// code means the connection was not authenticated (biliup dfdcb96/e3bb8a1) and
+// must fail so the supervisor reconnects. The body is never included in the
+// returned error because it may contain sensitive fields.
+func parseEnterRespCode(body []byte) (int, error) {
+	var resp struct {
+		Code *int `json:"code"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return 0, fmt.Errorf("弹幕进房响应解析失败（响应体已脱敏：%v）", err)
+	}
+	if resp.Code == nil {
+		return 0, errors.New("弹幕进房响应缺少数字 code 字段")
+	}
+	return *resp.Code, nil
 }
 
 func (c *LiveMessageClient) dispatchMessage(body []byte) {
