@@ -18,6 +18,7 @@ import (
 
 	"github.com/bilirec/bilirec/internal/modules/bilibili"
 	"github.com/bilirec/bilirec/pkg/logger"
+	"github.com/bilirec/bilirec/utils"
 )
 
 const (
@@ -62,7 +63,7 @@ func (s *Service) SaveAsync(ctx context.Context, coverURL, destPath string, l lo
 	}
 	go func() {
 		if err := s.save(ctx, coverURL, destPath); err != nil && ctx.Err() == nil {
-			l.Warnf("获取直播封面失败：%v", err)
+			l.Warnf("获取直播封面失败：%s", utils.RedactURLsInText(err.Error()))
 		}
 	}()
 }
@@ -98,7 +99,7 @@ func (s *Service) fetch(ctx context.Context, coverURL string) ([]byte, error) {
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, coverURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("创建封面请求失败（url=%s）：%w", utils.RedactURL(coverURL), utils.RedactError(err))
 	}
 	if s.bilic != nil {
 		for key, value := range s.bilic.StreamRequestHeaders() {
@@ -108,7 +109,7 @@ func (s *Service) fetch(ctx context.Context, coverURL string) ([]byte, error) {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("请求封面失败（url=%s）：%w", utils.RedactURL(coverURL), utils.RedactError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

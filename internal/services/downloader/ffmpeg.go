@@ -4,12 +4,12 @@ package downloader
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"strings"
+
+	"github.com/bilirec/bilirec/utils"
 )
 
 // FFmpegDownloader fetches a live stream with ffmpeg and remuxes it to FLV on
@@ -30,8 +30,11 @@ func (d *FFmpegDownloader) Name() string { return string(KindFFmpeg) }
 
 // Open implements Downloader.
 func (d *FFmpegDownloader) Open(ctx context.Context, spec Spec) (io.ReadCloser, error) {
-	if strings.TrimSpace(spec.URL) == "" {
-		return nil, errors.New("ffmpeg：流 URL 为空")
+	// Validate the raw URL before NormalizeURL ever prefixes it and before any
+	// process is spawned: a poisoned API response must not reach ffmpeg as an
+	// option or a non-HTTP protocol.
+	if err := validateExternalURLForOpen("ffmpeg", spec.URL); err != nil {
+		return nil, err
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -41,7 +44,7 @@ func (d *FFmpegDownloader) Open(ctx context.Context, spec Spec) (io.ReadCloser, 
 	if err != nil {
 		_ = outR.Close()
 		_ = outW.Close()
-		return nil, fmt.Errorf("启动 ffmpeg 失败：%w", err)
+		return nil, fmt.Errorf("启动 ffmpeg 失败（url=%s）：%w", utils.RedactURL(spec.URL), utils.RedactError(err))
 	}
 	// The parent no longer writes to the child's stdout: EOF arrives once the
 	// process tree exits.

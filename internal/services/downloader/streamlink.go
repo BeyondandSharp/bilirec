@@ -4,12 +4,12 @@ package downloader
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"strings"
+
+	"github.com/bilirec/bilirec/utils"
 )
 
 // StreamlinkDownloader fetches a live stream through a
@@ -29,8 +29,10 @@ func (d *StreamlinkDownloader) Name() string { return string(KindStreamlink) }
 
 // Open implements Downloader.
 func (d *StreamlinkDownloader) Open(ctx context.Context, spec Spec) (io.ReadCloser, error) {
-	if strings.TrimSpace(spec.URL) == "" {
-		return nil, errors.New("streamlink：流 URL 为空")
+	// Validate the raw URL before NormalizeURL adds a streamlink protocol
+	// prefix and before any process is spawned.
+	if err := validateExternalURLForOpen("streamlink", spec.URL); err != nil {
+		return nil, err
 	}
 
 	// streamlink stdout -> ffmpeg stdin.
@@ -52,7 +54,7 @@ func (d *StreamlinkDownloader) Open(ctx context.Context, spec Spec) (io.ReadClos
 		_ = slW.Close()
 		_ = outR.Close()
 		_ = outW.Close()
-		return nil, fmt.Errorf("启动 streamlink 失败：%w", err)
+		return nil, fmt.Errorf("启动 streamlink 失败（url=%s）：%w", utils.RedactURL(spec.URL), utils.RedactError(err))
 	}
 
 	ffCmd, ffLines, err := startCmd("ffmpeg", d.opts.FFmpegBin, streamlinkFFmpegArgs(), slR, outW, log)
@@ -63,7 +65,7 @@ func (d *StreamlinkDownloader) Open(ctx context.Context, spec Spec) (io.ReadClos
 		_ = slW.Close()
 		_ = outR.Close()
 		_ = outW.Close()
-		return nil, fmt.Errorf("启动 ffmpeg 失败：%w", err)
+		return nil, fmt.Errorf("启动 ffmpeg 失败：%w", utils.RedactError(err))
 	}
 
 	// The children hold their own descriptors; drop the parent copies so EOF
@@ -89,10 +91,16 @@ func streamlinkArgs(spec Spec) []string {
 		"--hls-playlist-reload-attempts", "1",
 	}
 	args = append(args, streamlinkHeaderArgs(spec.Headers)...)
+	// End option parsing before positional arguments. "-O" must stay before
+	// "--" because anything after it is positional (streamlink 8.x reports
+	// "unrecognized arguments: -O" otherwise); the URL is the first positional
+	// argument and "best" the second. The raw URL was already validated by
+	// ValidateExternalURL in Open.
 	args = append(args,
+		"-O",
+		"--",
 		NormalizeURL(spec.URL),
 		"best",
-		"-O",
 	)
 	return args
 }

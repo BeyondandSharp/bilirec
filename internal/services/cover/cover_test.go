@@ -120,6 +120,23 @@ func TestSaveAsyncEmptyInputsAreNoOps(t *testing.T) {
 	nilSvc.SaveAsync(context.Background(), "http://example.invalid/x", "/tmp/y-cover.jpg", logger.Nop())
 }
 
+func TestFetchErrorRedactsCoverURL(t *testing.T) {
+	svc := testCoverService(0)
+	coverURL := "://bad?sk=TOPSECRET&wsSecret=SESSION"
+	_, err := svc.fetch(context.Background(), coverURL)
+	if err == nil {
+		t.Fatal("expected malformed cover URL to fail")
+	}
+	for _, secret := range []string{"TOPSECRET", "SESSION"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("cover fetch error leaked %q: %v", secret, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "url=://bad?REDACTED") {
+		t.Fatalf("cover fetch error should carry the redacted URL, got: %v", err)
+	}
+}
+
 func TestPathFor(t *testing.T) {
 	got := PathFor("/records/user-1/title-20260309_140507.flv")
 	if want := "/records/user-1/title-20260309_140507-cover.jpg"; got != want {

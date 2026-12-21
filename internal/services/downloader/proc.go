@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bilirec/bilirec/pkg/logger"
+	"github.com/bilirec/bilirec/utils"
 )
 
 const (
@@ -73,7 +74,9 @@ func (w *lineWriter) flush() {
 }
 
 func (w *lineWriter) emit(line []byte) {
-	text := string(bytes.TrimRight(line, "\r"))
+	// Child stderr may echo the signed stream URL (ffmpeg prints the failing
+	// URL, streamlink logs it), so redact query values before logging.
+	text := utils.RedactURLsInText(string(bytes.TrimRight(line, "\r")))
 	if text == "" {
 		return
 	}

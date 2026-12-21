@@ -180,14 +180,15 @@ func TestStreamlinkArgs(t *testing.T) {
 		"--http-header", "User-Agent=UA/1.0",
 		"--http-header", "Referer=https://live.bilibili.com/",
 		"--http-header", "Origin=https://live.bilibili.com",
+		"-O",
+		"--",
 		"httpstream://https://cdn.example/live/abc.flv?wsSecret=sig",
 		"best",
-		"-O",
 	}
 	assertArgs(t, streamlinkArgs(spec), want)
 
 	hls := streamlinkArgs(Spec{URL: "https://cdn.example/live/index.m3u8", Format: "ts"})
-	assertArgsLast(t, hls, "https://cdn.example/live/index.m3u8")
+	assertStreamlinkTail(t, hls, "https://cdn.example/live/index.m3u8")
 	if !containsPair(hls, "--stream-segment-threads", "3") {
 		t.Fatalf("expected segment threads flag, got %v", hls)
 	}
@@ -261,16 +262,34 @@ func assertArgs(t *testing.T, got, want []string) {
 	}
 }
 
-func assertArgsLast(t *testing.T, args []string, wantLastURL string) {
+// assertStreamlinkTail checks the trailing positional section: options end
+// with "-O" (stdout mode), followed by "--", then the URL and "best".
+func assertStreamlinkTail(t *testing.T, args []string, wantURL string) {
 	t.Helper()
-	if len(args) < 3 {
-		t.Fatalf("unexpected args: %v", args)
+	dash := -1
+	for i, arg := range args {
+		if arg == "--" {
+			if dash >= 0 {
+				t.Fatalf("args %v: duplicate -- separator", args)
+			}
+			dash = i
+		}
 	}
-	if args[len(args)-3] != wantLastURL {
-		t.Fatalf("args %v: url = %q, want %q", args, args[len(args)-3], wantLastURL)
+	if dash < 0 {
+		t.Fatalf("args %v: missing -- separator before URL", args)
 	}
-	if args[len(args)-2] != "best" || args[len(args)-1] != "-O" {
-		t.Fatalf("args %v: expected trailing \"best -O\"", args)
+	if dash == 0 || args[dash-1] != "-O" {
+		t.Fatalf("args %v: expected -O immediately before --", args)
+	}
+	wantTail := []string{"--", wantURL, "best"}
+	tail := args[dash:]
+	if len(tail) != len(wantTail) {
+		t.Fatalf("args %v: tail = %q, want %q", args, tail, wantTail)
+	}
+	for i := range wantTail {
+		if tail[i] != wantTail[i] {
+			t.Fatalf("args %v: tail = %q, want %q", args, tail, wantTail)
+		}
 	}
 }
 

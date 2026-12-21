@@ -38,6 +38,22 @@ type internalStartParams struct {
 	session *Info // recovery only
 }
 
+// redactedURLPreview renders a stream URL for logs. Signed query values are
+// masked before truncation so a long query cannot push secrets into view or
+// truncate the host/path that is useful for troubleshooting.
+func redactedURLPreview(rawURL string) string {
+	return utils.TruncateString(utils.RedactURL(rawURL), 160)
+}
+
+// redactedErrorText renders err for logs with any embedded URLs redacted.
+// Returned errors are not altered; only their logged representation is.
+func redactedErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return utils.RedactURLsInText(err.Error())
+}
+
 func (r *Service) internalStart(p internalStartParams) error {
 	l := log.With("room", p.roomId)
 
@@ -110,7 +126,7 @@ func (r *Service) internalStart(p internalStartParams) error {
 			return err
 		}
 
-		urlPreview := utils.TruncateString(streamInfo.URL, 160)
+		urlPreview := redactedURLPreview(streamInfo.URL)
 		l.Debugf("trying stream url [%d/%d]: protocol=%s, format=%s, codec=%s, qn=%d, url=%s",
 			idx+1,
 			len(streams),
@@ -415,7 +431,7 @@ func (r *Service) connectStream(
 			if errors.Is(hlsErr, context.Canceled) || ctx.Err() != nil {
 				return nil, nil, nil, "", "", false, context.Canceled
 			}
-			l.Errorf("cannot start HLS stream: %v, will try next url", hlsErr)
+			l.Errorf("cannot start HLS stream: %s, will try next url", redactedErrorText(hlsErr))
 			return nil, nil, nil, "", "", false, nil
 		}
 		ch = hlsCh
@@ -435,8 +451,8 @@ func (r *Service) connectStream(
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return nil, nil, nil, "", "", false, context.Canceled
 			}
-			l.Errorf("cannot fetch url: %v, will try next url (protocol=%s, format=%s, codec=%s, qn=%d, url=%s)",
-				err,
+			l.Errorf("cannot fetch url: %s, will try next url (protocol=%s, format=%s, codec=%s, qn=%d, url=%s)",
+				redactedErrorText(err),
 				streamInfo.Protocol,
 				streamInfo.Format,
 				streamInfo.Codec,
@@ -472,13 +488,13 @@ func (r *Service) connectStream(
 			streamInfo.Codec,
 			streamInfo.Qn,
 			urlPreview,
-			utils.TruncateString(finalURL, 160),
+			redactedURLPreview(finalURL),
 		)
 
 		flvCh, flvErr := r.st.ReadFlvStream(resp, ctx, streamInfo.Qn, chunkPool, releaseChunkPool)
 		if flvErr != nil {
 			drainAndCloseBody(resp.RawBody())
-			l.Errorf("cannot capture url stream: %v, will try next url", flvErr)
+			l.Errorf("cannot capture url stream: %s, will try next url", redactedErrorText(flvErr))
 			return nil, nil, nil, "", "", false, nil
 		}
 		ch = flvCh
@@ -594,7 +610,7 @@ func (r *Service) connectExternalStream(
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return nil, nil, false
 		}
-		l.Warnf("外部下载器启动失败：downloader=%s source_format=%s qn=%d err=%v", kind, streamInfo.Format, streamInfo.Qn, err)
+		l.Warnf("外部下载器启动失败：downloader=%s source_format=%s qn=%d err=%s", kind, streamInfo.Format, streamInfo.Qn, redactedErrorText(err))
 		return nil, nil, false
 	}
 
