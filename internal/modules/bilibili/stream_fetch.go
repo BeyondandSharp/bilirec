@@ -34,7 +34,8 @@ type StreamFetchConfig struct {
 	// stopping at the first success.
 	CDNFallback bool
 	// ForceSource prefers HLS TS/fMP4 profiles at qn >= 10000 (within the
-	// caller's profile allow-list).
+	// caller's profile allow-list) and, for qn >= 10000 candidates other than
+	// 4K, emits a rewritten true-origin URL ahead of the API-provided URL.
 	ForceSource bool
 	// ReplaceCN01 is the candidate host list used to replace *-cn-gotcha01*
 	// stream hosts (random order, first 2xx range probe wins). It is
@@ -425,33 +426,60 @@ func appendUniqueStreamURLInfos(dst []StreamURLInfo, src []StreamURLInfo) []Stre
 	return dst
 }
 
-// applyForceSourcePreference moves TS/fMP4 profiles at qn>=10000 in front of
-// the sorted list, but only when the caller's profile allow-list includes an
-// HLS profile. Order inside each group is preserved.
+// applyForceSourcePreference implements force_source: it moves TS/fMP4 profiles
+// at qn>=10000 in front of the sorted list (only when the caller's profile
+// allow-list includes an HLS profile) and, for eligible candidates, inserts a
+// rewritten true-origin URL right before the original URL. The original URL is
+// kept as a fallback, so the recorder can try the rewritten address first and
+// fall back to the API-provided one if the CDN rejects it.
+//
+// Order inside each group is preserved and duplicate URLs are dropped (first
+// occurrence wins, appendUniqueStreamURLInfos semantics). Candidates at
+// qn=20000 (4K) are never rewritten, matching biliup (08222f3).
 func applyForceSourcePreference(streams []StreamURLInfo, options getStreamURLsOptions, cfg *StreamFetchConfig) []StreamURLInfo {
-	if cfg == nil || !cfg.ForceSource || len(streams) < 2 {
+	if cfg == nil || !cfg.ForceSource || len(streams) == 0 {
 		return streams
 	}
 	if !hlsProfilesAllowed(options.profiles) {
 		return streams
 	}
 
-	preferred := make([]StreamURLInfo, 0, len(streams))
+	preferred := make([]StreamURLInfo, 0, len(streams)*2)
 	rest := make([]StreamURLInfo, 0, len(streams))
+	rewrote := false
 	for _, info := range streams {
 		if isForcedSourceProfile(info) {
+			if canForceSourceRewrite(info) {
+				if rewritten, ok := rewriteForceSourceURL(info.URL); ok && rewritten != info.URL {
+					forced := info
+					forced.URL = rewritten
+					preferred = appendUniqueStreamURLInfos(preferred, []StreamURLInfo{forced})
+					rewrote = true
+				}
+			}
 			preferred = append(preferred, info)
 		} else {
 			rest = append(rest, info)
 		}
 	}
-	if len(preferred) == 0 || len(rest) == 0 {
+	if !rewrote {
+		if len(preferred) == 0 || len(rest) == 0 {
+			return streams
+		}
+		out := make([]StreamURLInfo, 0, len(streams))
+		out = append(out, preferred...)
+		out = append(out, rest...)
+		return out
+	}
+	if len(preferred) == 0 {
 		return streams
 	}
 
-	out := make([]StreamURLInfo, 0, len(streams))
-	out = append(out, preferred...)
-	out = append(out, rest...)
+	// Rewritten candidates may duplicate later originals; de-duplicate while
+	// preserving the preference/rewrite order.
+	out := make([]StreamURLInfo, 0, len(streams)*2)
+	out = appendUniqueStreamURLInfos(out, preferred)
+	out = appendUniqueStreamURLInfos(out, rest)
 	return out
 }
 
@@ -464,6 +492,180 @@ func isForcedSourceProfile(info StreamURLInfo) bool {
 	default:
 		return false
 	}
+}
+
+// canForceSourceRewrite reports whether force_source should generate a
+// rewritten true-origin URL candidate for info. 4K (qn=20000) is excluded, as
+// in biliup's select_stream_url.
+func canForceSourceRewrite(info StreamURLInfo) bool {
+	return isForcedSourceProfile(info) && info.Qn != int(Quality4K)
+}
+
+// rewriteForceSourceURL removes the re-encoded stream quality suffix (for
+// example _bluray) from the `live_*` path segment and truncates the `sk` query
+// value to 32 characters, producing a URL that requests the true original
+// stream from the same CDN host.
+//
+// It returns (original, false) when no rewrite applies: an explicit
+// `suffix=origin|uhd|maxhevc` query parameter is already present, the URL has
+// no `live_` segment or quality suffix, or stripping would not change the URL.
+//
+// Ported from biliup v1.5.1
+// (crates/biliup/src/downloader/live/bilibili.rs, rewrite_force_source_url /
+// strip_stream_quality_suffix / truncate_sk_query_param), MIT licensed.
+func rewriteForceSourceURL(streamURL string) (string, bool) {
+	beforeFragment, fragment, hasFragment := strings.Cut(streamURL, "#")
+	basePart, queryPart, hasQuery := strings.Cut(beforeFragment, "?")
+
+	querySuffix, hasExplicitSuffix := explicitStreamQualitySuffix(queryPart, hasQuery)
+	if hasExplicitSuffix {
+		switch strings.ToLower(querySuffix) {
+		case "origin", "uhd", "maxhevc":
+			// Already an explicit original/HDR quality request.
+			return streamURL, false
+		}
+	}
+
+	newBase, ok := stripStreamQualitySuffix(basePart, querySuffix, hasExplicitSuffix)
+	if !ok {
+		return streamURL, false
+	}
+
+	var out strings.Builder
+	out.WriteString(newBase)
+	if hasQuery {
+		out.WriteByte('?')
+		out.WriteString(truncateSKQueryParam(queryPart))
+	}
+	if hasFragment {
+		out.WriteByte('#')
+		out.WriteString(fragment)
+	}
+	return out.String(), true
+}
+
+// explicitStreamQualitySuffix returns the first non-empty (trimmed, decoded)
+// `suffix` query value. The query string is never re-encoded.
+func explicitStreamQualitySuffix(query string, hasQuery bool) (string, bool) {
+	if !hasQuery {
+		return "", false
+	}
+	for _, pair := range strings.Split(query, "&") {
+		key, value, hasEq := strings.Cut(pair, "=")
+		if !hasEq || formUnescape(key) != "suffix" {
+			continue
+		}
+		trimmed := strings.TrimSpace(formUnescape(value))
+		if trimmed != "" {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+// formUnescape mirrors application/x-www-form-urlencoded decoding used by
+// Rust's url::form_urlencoded::parse: '+' becomes a space and percent escapes
+// are decoded. Invalid escapes are left unchanged.
+func formUnescape(raw string) string {
+	if decoded, err := url.QueryUnescape(raw); err == nil {
+		return decoded
+	}
+	return raw
+}
+
+// stripStreamQualitySuffix removes `_<suffix>` from the first `live_*` path
+// segment. With an explicit suffix it is removed wherever it appears; without
+// one the last `_`-separated stem token is treated as the quality suffix only
+// when it is not a plain number and not origin/uhd/maxhevc.
+func stripStreamQualitySuffix(baseURL string, explicitSuffix string, hasExplicitSuffix bool) (string, bool) {
+	segments := strings.Split(baseURL, "/")
+	streamIdx := -1
+	for i, segment := range segments {
+		if strings.HasPrefix(segment, "live_") {
+			streamIdx = i
+			break
+		}
+	}
+	if streamIdx < 0 {
+		return "", false
+	}
+
+	segment := segments[streamIdx]
+	stem, ext, hasExt := strings.Cut(segment, ".")
+
+	suffixToStrip := explicitSuffix
+	if !hasExplicitSuffix {
+		parts := strings.Split(stem, "_")
+		if len(parts) < 4 {
+			return "", false
+		}
+		tag := parts[len(parts)-1]
+		if tag == "" || isASCIIDigits(tag) || isExplicitOriginQualityTag(tag) {
+			return "", false
+		}
+		suffixToStrip = tag
+	}
+	if suffixToStrip == "" {
+		return "", false
+	}
+
+	needle := "_" + suffixToStrip
+	var strippedStem string
+	switch {
+	case strings.HasSuffix(stem, needle):
+		strippedStem = strings.TrimSuffix(stem, needle)
+	case strings.Contains(stem, needle):
+		strippedStem = strings.Replace(stem, needle, "", 1)
+	default:
+		return "", false
+	}
+	if strippedStem == stem {
+		return "", false
+	}
+
+	rebuilt := strippedStem
+	if hasExt {
+		// Rust's split_once('.') yields an empty extension for a trailing dot;
+		// "." + ext reproduces both that and normal extensions.
+		rebuilt += "." + ext
+	}
+	outSegments := append([]string(nil), segments...)
+	outSegments[streamIdx] = rebuilt
+	return strings.Join(outSegments, "/"), true
+}
+
+func isExplicitOriginQualityTag(tag string) bool {
+	switch strings.ToLower(tag) {
+	case "origin", "uhd", "maxhevc":
+		return true
+	default:
+		return false
+	}
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// truncateSKQueryParam truncates the `sk` query value to 32 bytes, leaving
+// every other pair (and its original encoding/order) untouched.
+func truncateSKQueryParam(query string) string {
+	pairs := strings.Split(query, "&")
+	for i, pair := range pairs {
+		key, value, hasEq := strings.Cut(pair, "=")
+		if hasEq && key == "sk" && len(value) > 32 {
+			pairs[i] = "sk=" + value[:32]
+		}
+	}
+	return strings.Join(pairs, "&")
 }
 
 // hlsProfilesAllowed reports whether the caller allow-list includes TS/fMP4.

@@ -267,9 +267,15 @@ flvrepair danmaku-merge --output out.xml --inputs a.xml b.xml [...] [--offsets 0
   2. `CDN` non-empty: set query `cdn=<name>`; iterate list (first success unless `CDNFallback=true`,
      in which case append all successful CDN URL sets in order, de-duplicated).
   3. `ForceSource`: prefer TS/fMP4 profiles (only if user profile allow-list includes them) with qn≥10000.
+     For eligible candidates at qn≥10000 (except qn=20000 / 4K), also emit a rewritten true-origin URL
+     before the original URL: strip the re-encoded quality suffix (`_bluray` 等) from the `live_*` path
+     segment and truncate the `sk` query value to 32 chars; keep the original URL as fallback (the
+     recorder tries candidates in order). URLs already carrying `suffix=origin|uhd|maxhevc`, without a
+     `live_` segment or without a quality suffix are left untouched.
   4. `ReplaceCN01` (independent of `ForceSource`): whenever the resolved URL host is `*-cn-gotcha01*`
      and `ReplaceCN01` is non-empty, replace the host with candidates in random order; probe each with
      GET range 0-1023 (3s timeout) and keep the first 2xx; fall back to the original URL if none respond.
+     Host replacement runs before the `ForceSource` rewrite, so rewritten URLs use the replaced host.
   5. Preserve existing sorting/fallback behavior; log `api_host`, `cdn`, `force_source`, `replace_cn01`,
      `fallback_reason`.
 - WBI signing stays on current `wbi` client; doc note: custom API host must reverse-proxy the same

@@ -1005,6 +1005,308 @@ func TestApplyForceSourcePreference(t *testing.T) {
 	}
 }
 
+func TestRewriteForceSourceURL(t *testing.T) {
+	const longSK = "0123456789abcdef0123456789abcdef99999999"
+	const shortSK = "0123456789abcdef0123456789abcdef"
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+		ok   bool
+	}{
+		{
+			name: "bluray flv suffix is removed",
+			in:   "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890_bluray.flv?cdn=cn-gotcha01&expires=1700000000",
+			want: "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890.flv?cdn=cn-gotcha01&expires=1700000000",
+			ok:   true,
+		},
+		{
+			name: "explicit suffix=bluray removes suffix and truncates sk",
+			in:   "https://cn-tj-ct-01-01.bilivideo.com/live-bvc/678901/live_12345_67890_bluray/index.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=" + longSK,
+			want: "https://cn-tj-ct-01-01.bilivideo.com/live-bvc/678901/live_12345_67890/index.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=" + shortSK,
+			ok:   true,
+		},
+		{
+			name: "explicit suffix=origin is not rewritten",
+			in:   "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890/index.m3u8?cdn=cn-gotcha01&suffix=origin&sk=" + longSK,
+			want: "https://cn-gotcha01.bilivideo.com/live-bvc/678901/live_12345_67890/index.m3u8?cdn=cn-gotcha01&suffix=origin&sk=" + longSK,
+			ok:   false,
+		},
+		{
+			name: "explicit suffix=uhd is not rewritten",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv?suffix=uhd",
+			want: "https://cdn.example.com/live/live_1_2_3_bluray.flv?suffix=uhd",
+			ok:   false,
+		},
+		{
+			name: "explicit suffix=maxhevc is not rewritten",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv?suffix=maxhevc",
+			want: "https://cdn.example.com/live/live_1_2_3_bluray.flv?suffix=maxhevc",
+			ok:   false,
+		},
+		{
+			name: "no quality suffix is not rewritten",
+			in:   "https://cdn.example.com/live-bvc/10/live_12345_67890.flv?token=1",
+			want: "https://cdn.example.com/live-bvc/10/live_12345_67890.flv?token=1",
+			ok:   false,
+		},
+		{
+			name: "numeric last stem token is not treated as suffix",
+			in:   "https://cdn.example.com/live-bvc/10/live_12345_67890_10000.flv",
+			want: "https://cdn.example.com/live-bvc/10/live_12345_67890_10000.flv",
+			ok:   false,
+		},
+		{
+			name: "url without live_ segment is not rewritten",
+			in:   "https://cdn.example.com/other/stream_bluray.flv",
+			want: "https://cdn.example.com/other/stream_bluray.flv",
+			ok:   false,
+		},
+		{
+			name: "short sk is left untouched",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv?sk=short&a=1",
+			want: "https://cdn.example.com/live/live_1_2_3.flv?sk=short&a=1",
+			ok:   true,
+		},
+		{
+			name: "sk exactly 32 chars is left untouched",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv?sk=" + shortSK,
+			want: "https://cdn.example.com/live/live_1_2_3.flv?sk=" + shortSK,
+			ok:   true,
+		},
+		{
+			name: "query order and other params are preserved",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv?b=2&sk=" + longSK + "&suffix=bluray&a=1",
+			want: "https://cdn.example.com/live/live_1_2_3.flv?b=2&sk=" + shortSK + "&suffix=bluray&a=1",
+			ok:   true,
+		},
+		{
+			name: "fragment is preserved",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv?token=1#frag",
+			want: "https://cdn.example.com/live/live_1_2_3.flv?token=1#frag",
+			ok:   true,
+		},
+		{
+			name: "fragment without query is preserved",
+			in:   "https://cdn.example.com/live/live_1_2_3_bluray.flv#frag",
+			want: "https://cdn.example.com/live/live_1_2_3.flv#frag",
+			ok:   true,
+		},
+		{
+			name: "explicit suffix strips even short stems",
+			in:   "https://cdn.example.com/live/live_123_bluray.flv?suffix=bluray",
+			want: "https://cdn.example.com/live/live_123.flv?suffix=bluray",
+			ok:   true,
+		},
+		{
+			name: "explicit suffix that is absent is not rewritten",
+			in:   "https://cdn.example.com/live/live_123.flv?suffix=bluray",
+			want: "https://cdn.example.com/live/live_123.flv?suffix=bluray",
+			ok:   false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := rewriteForceSourceURL(test.in)
+			if ok != test.ok {
+				t.Fatalf("rewriteForceSourceURL(%q) ok = %v, want %v (got %q)", test.in, ok, test.ok, got)
+			}
+			if got != test.want {
+				t.Fatalf("rewriteForceSourceURL(%q) = %q, want %q", test.in, got, test.want)
+			}
+		})
+	}
+}
+
+func TestApplyForceSourcePreferenceRewritesOriginalURL(t *testing.T) {
+	const originURL = "https://cdn.example.com/live/live_1_2_3.m3u8?sk=0123456789abcdef0123456789abcdef"
+	streams := []StreamURLInfo{
+		{Format: "ts", Qn: 10000, URL: "https://cdn.example.com/live/live_1_2_3_bluray.m3u8?sk=0123456789abcdef0123456789abcdef99999999"},
+		{Format: "flv", Qn: 10000, URL: "https://cdn.example.com/live/a.flv"},
+	}
+	options := defaultGetStreamURLsOptions()
+
+	got := urlsOf(applyForceSourcePreference(streams, options, &StreamFetchConfig{ForceSource: true}))
+	want := []string{
+		originURL,
+		"https://cdn.example.com/live/live_1_2_3_bluray.m3u8?sk=0123456789abcdef0123456789abcdef99999999",
+		"https://cdn.example.com/live/a.flv",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("force_source urls = %v, want %v", got, want)
+	}
+
+	// A single forcibly eligible candidate must still get its rewritten
+	// original-quality URL ahead of the original URL.
+	single := []StreamURLInfo{
+		{Format: "ts", Qn: 10000, URL: "https://cdn.example.com/live/live_1_2_3_bluray.m3u8"},
+	}
+	got = urlsOf(applyForceSourcePreference(single, options, &StreamFetchConfig{ForceSource: true}))
+	want = []string{
+		"https://cdn.example.com/live/live_1_2_3.m3u8",
+		"https://cdn.example.com/live/live_1_2_3_bluray.m3u8",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("single candidate force_source urls = %v, want %v", got, want)
+	}
+
+	// 4K (qn=20000) is never rewritten.
+	fourK := []StreamURLInfo{
+		{Format: "fmp4", Qn: 20000, URL: "https://cdn-4k.example.com/live/live_1_2_3_bluray/index.m3u8"},
+		{Format: "ts", Qn: 10000, URL: "https://cdn-ts.example.com/live/live_1_2_3_bluray/index.m3u8"},
+	}
+	got = urlsOf(applyForceSourcePreference(fourK, options, &StreamFetchConfig{ForceSource: true}))
+	want = []string{
+		"https://cdn-4k.example.com/live/live_1_2_3_bluray/index.m3u8",
+		"https://cdn-ts.example.com/live/live_1_2_3/index.m3u8",
+		"https://cdn-ts.example.com/live/live_1_2_3_bluray/index.m3u8",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("4k/ts force_source urls = %v, want %v", got, want)
+	}
+
+	// Rewriting may collide with an already-present original URL; the output
+	// must be de-duplicated (first occurrence wins) while keeping the original
+	// _bluray URL as fallback.
+	dedup := []StreamURLInfo{
+		{Format: "ts", Qn: 10000, URL: "https://cdn.example.com/live/live_1_2_3_bluray.m3u8?sk=0123456789abcdef0123456789abcdef99999999"},
+		{Format: "ts", Qn: 10000, URL: originURL},
+	}
+	got = urlsOf(applyForceSourcePreference(dedup, options, &StreamFetchConfig{ForceSource: true}))
+	want = []string{
+		originURL,
+		"https://cdn.example.com/live/live_1_2_3_bluray.m3u8?sk=0123456789abcdef0123456789abcdef99999999",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("dedup force_source urls = %v, want %v", got, want)
+	}
+}
+
+func TestGetStreamURLsV2ForceSourceRewrite(t *testing.T) {
+	const longSK = "0123456789abcdef0123456789abcdef99999999"
+	const shortSK = "0123456789abcdef0123456789abcdef"
+	blurayBody := v2StreamBody(
+		fakeStream("ts", "avc", "https://cdn-ts.example.com",
+			"/live-bvc/10/live_123_456_bluray.m3u8",
+			"?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk="+longSK,
+			int(QualityOriginal)),
+		flvEntry("https://cdn-flv.example.com", "/live/a.flv", "", int(QualityOriginal)),
+	)
+
+	t.Run("rewritten original precedes original fallback", func(t *testing.T) {
+		server := newTestAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, blurayBody)
+		})
+		client := newTestClientWithUnusedOfficial(t)
+
+		infos, err := client.GetStreamURLsV2(testRoomID, WithFetchConfig(StreamFetchConfig{
+			APIHost:     server.URL,
+			ForceSource: true,
+		}))
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		got := urlsOf(infos)
+		want := []string{
+			"https://cdn-ts.example.com/live-bvc/10/live_123_456.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=" + shortSK,
+			"https://cdn-ts.example.com/live-bvc/10/live_123_456_bluray.m3u8?cdn=cn-gotcha01&expires=1700000000&suffix=bluray&sk=" + longSK,
+			"https://cdn-flv.example.com/live/a.flv",
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("urls = %v, want %v", got, want)
+		}
+		if infos[0].Format != "ts" || infos[0].Qn != int(QualityOriginal) ||
+			infos[1].Format != "ts" || infos[1].Qn != int(QualityOriginal) {
+			t.Fatalf("rewritten/fallback metadata lost: %+v", infos[:2])
+		}
+	})
+
+	t.Run("force_source off leaves bluray URL untouched", func(t *testing.T) {
+		server := newTestAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, blurayBody)
+		})
+		client := newTestClientWithUnusedOfficial(t)
+
+		infos, err := client.GetStreamURLsV2(testRoomID, WithFetchConfig(StreamFetchConfig{
+			APIHost: server.URL,
+		}))
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		got := urlsOf(infos)
+		if strings.Contains(strings.Join(got, "|"), "live_123_456.m3u8") {
+			t.Fatalf("force_source off must not rewrite URLs, got %v", got)
+		}
+		if len(got) != 2 {
+			t.Fatalf("expected 2 URLs, got %v", got)
+		}
+	})
+
+	t.Run("qn 20000 is not rewritten", func(t *testing.T) {
+		server := newTestAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, v2StreamBody(
+				fakeStream("fmp4", "avc", "https://cdn-4k.example.com",
+					"/live-bvc/10/live_123_456_bluray/index.m3u8", "", int(Quality4K)),
+				flvEntry("https://cdn-flv.example.com", "/live/a.flv", "", int(QualityOriginal)),
+			))
+		})
+		client := newTestClientWithUnusedOfficial(t)
+
+		infos, err := client.GetStreamURLsV2(testRoomID, WithFetchConfig(StreamFetchConfig{
+			APIHost:     server.URL,
+			ForceSource: true,
+		}))
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		got := urlsOf(infos)
+		if len(got) != 2 {
+			t.Fatalf("4K candidate must not be rewritten, got %v", got)
+		}
+		if !strings.Contains(got[0], "live_123_456_bluray/index.m3u8") {
+			t.Fatalf("4K URL changed: %v", got)
+		}
+	})
+
+	t.Run("cn01 replacement happens before force source rewrite", func(t *testing.T) {
+		probe := newTestAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusPartialContent)
+		})
+		api := newTestAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, v2StreamBody(
+				fakeStream("ts", "avc", "http://original-cn-gotcha01.bilivideo.com",
+					"/live-bvc/10/live_123_456_bluray/index.m3u8",
+					"?cdn=cn-gotcha01&suffix=bluray&sk="+longSK,
+					int(QualityOriginal)),
+			))
+		})
+		client := newTestClientWithUnusedOfficial(t)
+		candidate := strings.TrimPrefix(probe.URL, "http://")
+
+		infos, err := client.GetStreamURLsV2(testRoomID, WithFetchConfig(StreamFetchConfig{
+			APIHost:     api.URL,
+			ForceSource: true,
+			ReplaceCN01: []string{candidate},
+		}))
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		got := urlsOf(infos)
+		want := []string{
+			"http://" + candidate + "/live-bvc/10/live_123_456/index.m3u8?cdn=cn-gotcha01&suffix=bluray&sk=" + shortSK,
+			"http://" + candidate + "/live-bvc/10/live_123_456_bluray/index.m3u8?cdn=cn-gotcha01&suffix=bluray&sk=" + longSK,
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("urls = %v, want %v", got, want)
+		}
+		if probe.requestCount() != 1 {
+			t.Fatalf("probe request count = %d, want 1", probe.requestCount())
+		}
+	})
+}
+
 // ---------------------------------------------------------------------------
 // cn-gotcha01 host replacement (§6.3)
 // ---------------------------------------------------------------------------

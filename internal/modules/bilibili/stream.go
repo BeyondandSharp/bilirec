@@ -243,8 +243,12 @@ func (c *Client) GetStreamURLsV2WithExtra(roomID int, opts ...GetStreamURLsOptio
 	}
 
 	sortStreams(streamInfos, int(options.qn))
-	streamInfos = applyForceSourcePreference(streamInfos, options, fetchConfig)
+	// Mirror biliup's selection order: replace cn-gotcha01 hosts on the
+	// API-provided candidates first, then derive force_source original-quality
+	// URLs from the (possibly host-replaced) candidates so the rewritten URL
+	// keeps the healthy replacement host. Either option still works on its own.
 	streamInfos = c.applyCN01HostReplacement(roomID, streamInfos, fetchConfig)
+	streamInfos = applyForceSourcePreference(streamInfos, options, fetchConfig)
 	return streamInfos, extra, nil
 }
 
