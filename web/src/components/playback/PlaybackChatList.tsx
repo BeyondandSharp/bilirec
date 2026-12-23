@@ -240,6 +240,7 @@ export function PlaybackChatList({
 
   return (
     <div
+      data-playback-gesture="ignore"
       className={cn(
         "pointer-events-auto flex flex-col",
         panel

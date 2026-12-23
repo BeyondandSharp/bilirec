@@ -337,6 +337,8 @@ export const common = {
     "resetSettings": "重置默认",
     "liveNow": "LIVE",
     "goLive": "回到直播",
+    "gestureVolume": "音量",
+    "gestureVolumeUnsupported": "当前浏览器不支持在页面内调节音量，请使用系统音量键。",
     "previewLocating": "正在定位…",
     "nativePlayer": "用原生浏览器播放",
     "nativePlayerShort": "原生播放",

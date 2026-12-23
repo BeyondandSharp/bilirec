@@ -339,6 +339,8 @@ export const common = {
     resetSettings: "Reset to defaults",
     liveNow: "LIVE",
     goLive: "Back to live",
+    gestureVolume: "Volume",
+    gestureVolumeUnsupported: "This browser cannot change the volume from the page; use the system volume keys.",
     previewLocating: "Locating…",
     nativePlayer: "Use native browser player",
     nativePlayerShort: "Native player",

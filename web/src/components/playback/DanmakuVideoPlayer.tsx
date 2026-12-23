@@ -39,7 +39,12 @@ import {
   SubtitlesSlashIcon,
 } from "@phosphor-icons/react"
 import { PreviewDvrRange, PreviewLiveStatus } from "@/components/playback/PreviewDvrRange"
+import {
+  PlaybackGestureHud,
+  type PlaybackGestureHudHandle,
+} from "@/components/playback/PlaybackGestureHud"
 import { usePreviewDvr, type PreviewDvrState } from "@/hooks/use-preview-dvr"
+import { usePlaybackGestures } from "@/hooks/use-playback-gestures"
 import { EventOverlayLayer, type OverlayLayout } from "@/components/playback/EventOverlayLayer"
 import { PlaybackChatList } from "@/components/playback/PlaybackChatList"
 import { PlaybackSubtitleOverlay } from "@/components/playback/PlaybackSubtitleOverlay"
@@ -656,6 +661,18 @@ export function DanmakuVideoPlayer({
     previewSession
   )
   previewDvrRef.current = previewDvr
+
+  // Touch gestures on the picture: swipe horizontally for progress, vertically
+  // on the right half for volume.
+  const gestureHudRef = useRef<PlaybackGestureHudHandle>(null)
+  usePlaybackGestures({
+    stageRef,
+    videoRef,
+    dvrRef: preview ? previewDvrRef : null,
+    onHud: (hud) => gestureHudRef.current?.show(hud),
+    onHudHide: (delayMs) => gestureHudRef.current?.hide(delayMs),
+    onVolumeUnsupported: () => toast.info(t("playbackPlayer.gestureVolumeUnsupported")),
+  })
 
   const previewRoomId = preview?.roomId
   const previewRecordDanmaku = !!preview?.recordDanmaku
@@ -2377,7 +2394,7 @@ export function DanmakuVideoPlayer({
             preload="metadata"
             disablePictureInPicture
             crossOrigin={renewPlaybackUrl ? "anonymous" : undefined}
-            className="h-full w-full bg-black"
+            className="h-full w-full touch-none bg-black"
             style={{ objectFit, objectPosition: videoObjectPosition }}
           >
             {subtitleTrackSrc ? (
@@ -2925,7 +2942,7 @@ export function DanmakuVideoPlayer({
         <div
           ref={portraitPictureTapRef}
           className={cn(
-            "absolute z-17 touch-manipulation",
+            "absolute z-17 touch-none",
             portraitChatChrome ? "pointer-events-auto" : "pointer-events-none"
           )}
           aria-hidden
@@ -2991,6 +3008,8 @@ export function DanmakuVideoPlayer({
             />
           )}
         </div>
+
+        <PlaybackGestureHud ref={gestureHudRef} />
 
         {chatPanelFloating ? (
           <PlaybackChatList
