@@ -33,6 +33,14 @@ services:
         # 0 = slim（不带 ffmpeg/streamlink）；本示例固定为 0。
         WITH_EXTRA: "0"
         VERSION: ${BILIREC_VERSION:-dev}
+        # 下载源镜像（与发布 Action 注入的同名构建参数一致；留空 = 上游默认源）：
+        #   BASE_REGISTRY=r.fchscastle.com APK_PROXY=https://r.fchscastle.com/apk
+        #   NPM_REGISTRY=https://r.fchscastle.com/npm CARGO_MIRROR_REGISTRY=sparse+https://rsproxy.cn/index/
+        BASE_REGISTRY: ${BASE_REGISTRY:-docker.io}
+        APK_PROXY: ${APK_PROXY:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+        CARGO_MIRROR_REGISTRY: ${CARGO_MIRROR_REGISTRY:-}
     image: local-alpine:latest
     container_name: bilirec-alpine-slim
     init: true

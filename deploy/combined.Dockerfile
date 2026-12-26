@@ -11,11 +11,16 @@
 # Tagged `local` by build.sh; for separate images see deploy/Dockerfile
 # (local-backend) and deploy/web.Dockerfile (local-frontend).
 
-ARG GO_IMAGE=golang:1.27-bookworm
-ARG RUST_IMAGE=rust:1-slim-bookworm
-ARG NODE_IMAGE=node:24-slim
-ARG RUNTIME_IMAGE=python:3.13-slim
-ARG FFMPEG_IMAGE=mwader/static-ffmpeg:7.1
+# Download sources: the release Action injects BASE_REGISTRY / APT_PROXY /
+# NPM_REGISTRY / PIP_INDEX_URL / GOPROXY / CARGO_MIRROR_REGISTRY as build args
+# (see action-template's docker-build-push README); unset = upstream defaults.
+# No internal address is hard-coded here.
+ARG BASE_REGISTRY=docker.io
+ARG GO_IMAGE=${BASE_REGISTRY}/library/golang:1.27-bookworm
+ARG RUST_IMAGE=${BASE_REGISTRY}/library/rust:1-slim-bookworm
+ARG NODE_IMAGE=${BASE_REGISTRY}/library/node:24-slim
+ARG RUNTIME_IMAGE=${BASE_REGISTRY}/library/python:3.13-slim
+ARG FFMPEG_IMAGE=${BASE_REGISTRY}/mwader/static-ffmpeg:7.1
 
 # ---------------------------------------------------------------------------
 # 1. Frontend static build
@@ -23,11 +28,16 @@ ARG FFMPEG_IMAGE=mwader/static-ffmpeg:7.1
 FROM ${NODE_IMAGE} AS web-build
 
 ARG PNPM_VERSION=11.1.2
+# NPM_REGISTRY is injected by CI (the internal npm registry); unset = npmjs.org.
+ARG NPM_REGISTRY=
 ENV PNPM_HOME=/usr/local/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 
 WORKDIR /web
-RUN npm install -g pnpm@${PNPM_VERSION}
+RUN if [ -n "${NPM_REGISTRY}" ]; then \
+        npm config set registry "${NPM_REGISTRY}"; \
+    fi \
+    && npm install -g pnpm@${PNPM_VERSION}
 
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
@@ -40,12 +50,13 @@ RUN pnpm build
 # ---------------------------------------------------------------------------
 FROM ${GO_IMAGE} AS go-build
 
-ARG GOPROXY_URL=https://goproxy.cn,direct
+# GOPROXY is injected by CI (GOPROXY=...); the default is the public China mirror.
+ARG GOPROXY=https://goproxy.cn,direct
 ARG SWAG_VERSION=v1.16.6
 # Version embedded in pkg/updatecheck (CI passes VERSION; local builds default dev).
 ARG VERSION=dev
 
-ENV GOPROXY=${GOPROXY_URL} \
+ENV GOPROXY=${GOPROXY} \
     GOSUMDB=off \
     CGO_ENABLED=0
 
@@ -73,11 +84,20 @@ RUN go build -trimpath \
 # ---------------------------------------------------------------------------
 FROM ${RUST_IMAGE} AS rust-build
 
+# Optional Cargo/rustup mirrors (CI: DOCKER_BUILD_ARGS); unset = crates.io / rustup defaults.
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
+ARG CARGO_MIRROR_REGISTRY
+
 ENV CARGO_TERM_COLOR=never
 
 WORKDIR /src
 COPY rust/ ./rust/
-RUN cargo build --locked --manifest-path rust/Cargo.toml --workspace --release \
+RUN if [ -n "${CARGO_MIRROR_REGISTRY:-}" ]; then \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR_REGISTRY}" \
+            > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && cargo build --locked --manifest-path rust/Cargo.toml --workspace --release \
     && install -D -m 0755 rust/target/release/flvrepair /out/flvrepair
 
 # ---------------------------------------------------------------------------
@@ -90,12 +110,21 @@ FROM ${FFMPEG_IMAGE} AS ffmpeg-static
 # ---------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS runtime
 
+# APT_PROXY / PIP_INDEX_URL are injected by CI; unset = distro / PyPI defaults.
+ARG APT_PROXY=
+ARG PIP_INDEX_URL=
 ARG STREAMLINK_VERSION=8.6.2
 ARG WITH_EXTRA=0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update \
+RUN if [ -n "${APT_PROXY}" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+            [ -f "$f" ] || continue; \
+            sed -i -E "s|^(URIs:[[:space:]]*)https?://[^/]+|\1${APT_PROXY}|g; s|^(deb[[:space:]]+)https?://[^/]+|\1${APT_PROXY}|g" "$f"; \
+        done; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         gosu \
@@ -103,7 +132,9 @@ RUN apt-get update \
         tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && if [ "$WITH_EXTRA" = "1" ]; then \
-         python3 -m pip install --no-cache-dir --break-system-packages \
+         pip_index=""; \
+         if [ -n "${PIP_INDEX_URL}" ]; then pip_index="--index-url ${PIP_INDEX_URL}"; fi; \
+         python3 -m pip install --no-cache-dir --break-system-packages $pip_index \
            "streamlink==${STREAMLINK_VERSION}" \
          && streamlink --version; \
        fi \

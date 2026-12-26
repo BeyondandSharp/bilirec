@@ -18,7 +18,15 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       args:
-        GOPROXY_URL: ${GOPROXY_URL:-https://goproxy.cn,direct}
+        # 下载源镜像（与发布 Action 注入的同名构建参数一致；留空 = 上游默认源）：
+        #   BASE_REGISTRY=r.fchscastle.com APT_PROXY=https://r.fchscastle.com/deb
+        #   PIP_INDEX_URL=https://r.fchscastle.com/simple
+        #   CARGO_MIRROR_REGISTRY=sparse+https://rsproxy.cn/index/
+        BASE_REGISTRY: ${BASE_REGISTRY:-docker.io}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+        APT_PROXY: ${APT_PROXY:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        CARGO_MIRROR_REGISTRY: ${CARGO_MIRROR_REGISTRY:-}
         STREAMLINK_VERSION: ${STREAMLINK_VERSION:-8.6.2}
         # Image version reported by /version (CONFIG-V2 §8); CI passes the tag.
         VERSION: ${BILIREC_VERSION:-dev}
@@ -100,6 +108,10 @@ services:
     build:
       context: ..
       dockerfile: deploy/web.Dockerfile
+      args:
+        # 下载源镜像：留空 = Docker Hub / npmjs.org 默认源。
+        BASE_REGISTRY: ${BASE_REGISTRY:-docker.io}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
     image: bilirec-web:${WEB_TAG:-dev}
     container_name: bilirec-web
     restart: unless-stopped

@@ -6,14 +6,21 @@
 |---|---|---|
 | [.forgejo/workflows/docker-publish.yml](../.forgejo/workflows/docker-publish.yml) | `push` tag | 构建各变体镜像并推送到 Docker Hub 与 ghcr.io：先推 staging，全部变体成功后才提升为最终 tag |
 | [.forgejo/workflows/release.yml](../.forgejo/workflows/release.yml) | `push` tag | 在 **Forgejo 与 GitHub** 创建/复用同一 tag 的 Release（自动 changelog） |
+| [.forgejo/workflows/release-delete.yml](../.forgejo/workflows/release-delete.yml) | `delete` ref | 删除 semver tag 时删除 Forgejo / GitHub 上对应的 Release（幂等；`RELEASE_DELETE_DRY_RUN` 可演练） |
 
-两个手动入口：[.forgejo/workflows/docker-publish-manual.yml](../.forgejo/workflows/docker-publish-manual.yml)
-（`version` / `variants` / `dry_run`）与
-[.forgejo/workflows/release-manual.yml](../.forgejo/workflows/release-manual.yml)（`version` / `dry_run`）。
+另外四个入口：
 
-四个入口都是**复制一次、之后不再修改的冻结入口**：编排、程序和重试策略都在模板仓库
-`BeyondandSharp/action-template` 的 reusable workflow 里（入口里的 `@main`）。改发布流程只需改模板仓库，
-本仓库的 `.forgejo` 不动；本仓库自己维护的只有 `.forgejo/release/` 里的 hook（见下）。
+| 入口 | 触发 | 做什么 |
+|---|---|---|
+| [.forgejo/workflows/docker-publish-manual.yml](../.forgejo/workflows/docker-publish-manual.yml) | 手动 dispatch | 指定 `version` / `variants` / `dry_run` 重新构建镜像 |
+| [.forgejo/workflows/release-manual.yml](../.forgejo/workflows/release-manual.yml) | 手动 dispatch | 指定 `version` / `dry_run` 重新发 Release |
+| [.forgejo/workflows/docker-promote.yml](../.forgejo/workflows/docker-promote.yml) | `push` main/master | 把 HEAD 上最新 tag 的 staging 镜像提升为最终 tag（纯 registry 复制，不重新构建；没有新 tag 时绿色跳过） |
+| [.forgejo/workflows/release-promote.yml](../.forgejo/workflows/release-promote.yml) | `push` main/master | 把最新 tag 的 Pre-release 翻成正式 Release（不重新打包；没有新 tag 时绿色跳过） |
+
+这些入口全部是**复制一次、之后不再修改的冻结入口**（与模板仓库 `BeyondandSharp/action-template`
+逐字一致）：编排、程序和重试策略都在模板仓库的 reusable workflow 里（入口里的 `@main`）。改发布流程
+只需改模板仓库，本仓库的 `.forgejo` 不动；本仓库自己维护的只有 `.forgejo/release/` 里的 hook（见下）。
+`release-delete.yml` 必须存在于**默认分支**，Forgejo 才会在删除 tag 时触发清理。
 
 两个 run **相互独立**：镜像构建失败不会阻止 Release 创建，Release 失败也不会回滚镜像。需要“镜像成功才发
 Release”时，先停掉一边（或手动 dispatch），另一边成功后再补发。
@@ -36,7 +43,38 @@ Release”时，先停掉一边（或手动 dispatch），另一边成功后再�
 | `GHCR_IMAGE` | Variable（可选） | 例如 `ghcr.io/BeyondandSharp/bilirec`；GHCR 命名空间与 Forgejo owner 不同名时必填 |
 | `DOCKER_VARIANTS` | Variable（可选） | 变体表（见“变体与 tag”）；不设置时用 Action 内置默认表 |
 | `DOCKER_PLATFORMS` | Variable（可选） | 覆盖平台；默认按变体表（当前为 `linux/amd64`） |
-| `DOCKER_FORCE_BUILD`、`DOCKER_RETRY_*`、`APT_PROXY`、`NPM_PROXY` 等 | Variable（可选） | 语义见 action-template 的 `docker-build-push/README.md` |
+| `DOCKER_FORCE_BUILD`、`DOCKER_RETRY_*`、`DOCKER_BUILD_ARGS`、`APT_PROXY`、`NPM_PROXY` 等 | Variable（可选） | 语义见 action-template 的 `docker-build-push/README.md`；下载源见下节 |
+
+### 下载源加速（镜像与包源）
+
+Action 会把下载源地址作为 `--build-arg` 注入构建，Dockerfile 里声明同名 `ARG` 后自动生效。
+**不设置任何仓库变量时**使用模板默认值（`https://r.fchscastle.com` 系列）；要换源就用同名仓库变量覆盖：
+
+| 构建参数 | 来源（默认） | 加速的下载源 |
+|---|---|---|
+| `BASE_REGISTRY` | `DOCKER_REGISTRY_MIRRORS` 首个 mirror 的主机名（默认 `r.fchscastle.com`） | 基础镜像：`${BASE_REGISTRY}/library/...` 官方镜像及 `mwader/static-ffmpeg` |
+| `GOPROXY` | `GOPROXY`（默认 `https://r.fchscastle.com/go`） | Go 模块、`go install swag` |
+| `NPM_REGISTRY` | `NPM_PROXY` 判为 registry 的结果（默认 `/npm`） | 前端 `npm` / `pnpm install` |
+| `PIP_INDEX_URL` | `PIP_PROXY` 判为 index 的结果（默认 `/simple` 或 `/index`） | 运行时 `pip install streamlink` |
+| `APT_PROXY` | `APT_PROXY` 判为镜像根的结果（默认 `/deb`） | Debian 运行时 `apt-get install` |
+| `APK_PROXY` | `APK_REPO`（优先）或 apt 镜像根 | Alpine 构建/运行时的 `apk add` |
+| `CARGO_MIRROR_REGISTRY`、`RUSTUP_DIST_SERVER`、`RUSTUP_UPDATE_ROOT` | **模板不自动注入**，写在 `DOCKER_BUILD_ARGS` 里 | Cargo crates 与 rustup 工具链 |
+
+- **NORA（`r.fchscastle.com`）注意**：apt / npm / pip / go 的默认值会自动展开到 `/deb`、`/npm`、`/simple`、
+  `/go`；apk 仓库挂在 `/apk/alpine/...`，若 Alpine 构建报 apk 404，把仓库变量 `APK_REPO` 设为
+  `https://r.fchscastle.com/apk`（裸域名会拼出 `/alpine/...`）。
+- **Cargo / rustup**：在仓库变量 `DOCKER_BUILD_ARGS` 里按行写 `KEY=VALUE`，例如：
+  ```
+  CARGO_MIRROR_REGISTRY=sparse+https://rsproxy.cn/index/
+  RUSTUP_DIST_SERVER=https://rsproxy.cn
+  RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+  ```
+  Dockerfile 的 rust 阶段声明了这三个 `ARG`：`CARGO_MIRROR_REGISTRY` 非空时写入
+  `$CARGO_HOME/config.toml` 做 crates-io 源替换；`RUSTUP_*` 作为环境变量交给 rustup
+  （当前 `rust:1-*` 基础镜像已自带工具链，通常用不到）。
+- **本地构建**：`build.sh` / `build-alpine.sh` 与 compose 会从同名环境变量透传这些参数（留空则不传），
+  例如 `BASE_REGISTRY=r.fchscastle.com APT_PROXY=https://r.fchscastle.com/deb ./build.sh`；
+  不设置时走 Docker Hub / 公共默认源，Dockerfile 里没有写死任何内网地址。
 
 ### Release（release）
 
@@ -49,6 +87,8 @@ Release”时，先停掉一边（或手动 dispatch），另一边成功后再�
 | `RELEASE_TO_GITHUB` / `RELEASE_ASSETS_TO_GITHUB` | Variable（可选，默认 true） | GitHub 侧同上；只发 Forgejo 时把两个都设 `false`（同时不再需要 GitHub token，也跳过同步等待） |
 | `RELEASE_BRANCHES` | Variable（可选） | 发布分支允许列表，逗号/空白分隔；不设置 = `main,master` |
 | `RELEASE_PRECHECK_OVERRIDE` | Variable（可选） | `pass` / `fail` / `skip`，临时覆盖本仓库的 preflight；正常发布不要长期打开 |
+| `RELEASE_DELETE_ON_TAG_REMOVE` | Variable（可选，默认 true） | 删除 semver tag 时同步删除两端对应的 Release；设 `false` 关闭清理 |
+| `RELEASE_DELETE_DRY_RUN` | Variable（可选，默认 false） | 删除 tag 时只打印将删除的 Release，不发 DELETE |
 | `ACTION_TOKEN` / `ACTION_REF` | Secret / Variable（可选） | 模板仓库私有时的只读 checkout token；钉版本时与入口的 `@ref` 保持一致 |
 
 GitHub 侧通常由 **Forgejo push mirror** 异步同步 tag。Release Action 会轮询 GitHub，直到同一 tag 指向同一
@@ -122,6 +162,9 @@ git push origin v0.5.0
 
 tag 必须是 semver（`v1.2.3` / `1.2.3` / `1.2.3-rc.1`），否则两个 workflow 都不会触发。workflow 与 hook 都从
 **tag 的树**读取，所以 `.forgejo` 的改动必须先提交并包含在 tag 里。
+
+删除 tag（`git push origin :refs/tags/v0.5.0`）会触发 `release-delete.yml`，按 `RELEASE_TO_FORGEJO` /
+`RELEASE_TO_GITHUB` 清理两端对应的 Release；不跑 preflight / 不打包，重复执行安全。
 
 ## 失败重试
 

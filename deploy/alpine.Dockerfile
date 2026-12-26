@@ -8,27 +8,39 @@
 # ffmpeg choice: Alpine's `apk` ffmpeg is used (measured ~4MB smaller than
 # copying the 129MB static ffmpeg binary, and it is native musl).
 
-ARG GO_IMAGE=golang:1.27-alpine
-ARG RUST_IMAGE=rust:1-alpine
-ARG RUNTIME_IMAGE=alpine:3.24
+# Download sources: the release Action injects BASE_REGISTRY / APK_PROXY /
+# GOPROXY / CARGO_MIRROR_REGISTRY as build args (see action-template's
+# docker-build-push README); unset = upstream defaults. No internal address is
+# hard-coded here.
+ARG BASE_REGISTRY=docker.io
+ARG GO_IMAGE=${BASE_REGISTRY}/library/golang:1.27-alpine
+ARG RUST_IMAGE=${BASE_REGISTRY}/library/rust:1-alpine
+ARG RUNTIME_IMAGE=${BASE_REGISTRY}/library/alpine:3.24
 
 # ---------------------------------------------------------------------------
 # 1. Go backend + generated swagger docs (CGO-free / musl compatible)
 # ---------------------------------------------------------------------------
 FROM ${GO_IMAGE} AS go-build
 
-ARG GOPROXY_URL=https://goproxy.cn,direct
+# GOPROXY is injected by CI (GOPROXY=...); the default is the public China mirror.
+ARG GOPROXY=https://goproxy.cn,direct
+ARG APK_PROXY=
 ARG SWAG_VERSION=v1.16.6
 # Version embedded in pkg/updatecheck (CI passes VERSION; local builds default dev).
 ARG VERSION=dev
 
-ENV GOPROXY=${GOPROXY_URL} \
+ENV GOPROXY=${GOPROXY} \
     GOSUMDB=off \
     CGO_ENABLED=0
 
 WORKDIR /src
 
-RUN apk add --no-cache git
+# Base images differ: some use <host>/alpine/vX.Y/..., newer ones <host>/vX.Y/...;
+# normalize both to <APK_PROXY>/alpine/<release>/ before installing.
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s#^https?://[^/]+(/alpine)?/(v[0-9]+\.[0-9]+|edge)/#${APK_PROXY}/alpine/\2/#" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache git
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -52,11 +64,20 @@ RUN go build -trimpath \
 # ---------------------------------------------------------------------------
 FROM ${RUST_IMAGE} AS rust-build
 
+# Optional Cargo/rustup mirrors (CI: DOCKER_BUILD_ARGS); unset = crates.io / rustup defaults.
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
+ARG CARGO_MIRROR_REGISTRY
+
 ENV CARGO_TERM_COLOR=never
 
 WORKDIR /src
 COPY rust/ ./rust/
-RUN cargo build --locked --manifest-path rust/Cargo.toml --workspace --release \
+RUN if [ -n "${CARGO_MIRROR_REGISTRY:-}" ]; then \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR_REGISTRY}" \
+            > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && cargo build --locked --manifest-path rust/Cargo.toml --workspace --release \
     && install -D -m 0755 rust/target/release/flvrepair /out/flvrepair
 
 # ---------------------------------------------------------------------------
@@ -64,9 +85,15 @@ RUN cargo build --locked --manifest-path rust/Cargo.toml --workspace --release \
 # ---------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS runtime
 
+ARG APK_PROXY=
 ARG WITH_EXTRA=0
 
-RUN apk add --no-cache \
+# Base images differ: some use <host>/alpine/vX.Y/..., newer ones <host>/vX.Y/...;
+# normalize both to <APK_PROXY>/alpine/<release>/ before installing.
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s#^https?://[^/]+(/alpine)?/(v[0-9]+\.[0-9]+|edge)/#${APK_PROXY}/alpine/\2/#" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache \
         ca-certificates \
         shadow \
         su-exec \

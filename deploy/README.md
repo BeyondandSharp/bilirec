@@ -28,18 +28,29 @@ Stages: `go-build` (Go backend **with generated swagger docs**), `rust-build`
 (`cargo build --release`, binary `flvrepair`), `runtime` (Debian/Python slim +
 `ffmpeg` + `streamlink`; both binaries on `PATH`; non-root uid/gid 10001).
 
-Build args: `GO_IMAGE`, `RUST_IMAGE`, `RUNTIME_IMAGE`, `FFMPEG_IMAGE`,
-`GOPROXY_URL`, `SWAG_VERSION`, `STREAMLINK_VERSION`, `WITH_EXTRA` (`0` = slim,
-`1` = full ffmpeg/streamlink) and `VERSION` (default `dev`; embedded into
-`pkg/updatecheck.currentVersionInjected`). Example:
+Build args: `GO_IMAGE`, `RUST_IMAGE`, `NODE_IMAGE`, `RUNTIME_IMAGE`, `FFMPEG_IMAGE`
+(defaults go through `${BASE_REGISTRY}/...`), `SWAG_VERSION`, `STREAMLINK_VERSION`,
+`WITH_EXTRA` (`0` = slim, `1` = full ffmpeg/streamlink) and `VERSION` (default
+`dev`; embedded into `pkg/updatecheck.currentVersionInjected`).
+
+Download-source mirrors (same names the release Action injects; unset = upstream
+defaults, nothing internal is hard-coded): `BASE_REGISTRY` (default `docker.io`),
+`GOPROXY` (default `https://goproxy.cn,direct`), `NPM_REGISTRY`, `PIP_INDEX_URL`,
+`APT_PROXY`, `APK_PROXY`, `CARGO_MIRROR_REGISTRY` (`sparse+https://...`),
+`RUSTUP_DIST_SERVER`, `RUSTUP_UPDATE_ROOT`. Example (local mirror, see
+`docs/RELEASE-CI.md`):
 
 ```bash
-docker build --build-arg VERSION=v0.4.0 -f deploy/Dockerfile -t bilirec-rust:v0.4.0 .
+docker build --build-arg VERSION=v0.4.0 \
+  --build-arg BASE_REGISTRY=r.fchscastle.com \
+  --build-arg APT_PROXY=https://r.fchscastle.com/deb \
+  -f deploy/Dockerfile -t bilirec-rust:v0.4.0 .
 ```
 
 `./build.sh` / `./build-alpine.sh` pass `VERSION` from the environment or
-`git describe --tags --always --dirty`; the Forgejo release workflow passes the
-release tag automatically.
+`git describe --tags --always --dirty`, and forward any of the mirror variables
+above when set in the environment; the Forgejo release workflow passes the
+release tag and mirror args automatically.
 
 ## Configuration (`.env`)
 

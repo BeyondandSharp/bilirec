@@ -166,8 +166,13 @@ docker build -f deploy/alpine-combined.Dockerfile -t local-alpine . # Alpine 前
 docker build -f deploy/alpine-web.Dockerfile -t local-frontend-alpine .
 ```
 
-- Build args：`VERSION`、`WITH_EXTRA`（0=slim，1=full）、`GOPROXY_URL`、`SWAG_VERSION`、
-  `STREAMLINK_VERSION`、`GO_IMAGE`/`RUST_IMAGE`/`NODE_IMAGE`/`RUNTIME_IMAGE`/`FFMPEG_IMAGE`。
+- Build args：`VERSION`、`WITH_EXTRA`（0=slim，1=full）、`SWAG_VERSION`、`STREAMLINK_VERSION`、
+  `GO_IMAGE`/`RUST_IMAGE`/`NODE_IMAGE`/`RUNTIME_IMAGE`/`FFMPEG_IMAGE`（默认走 `${BASE_REGISTRY}/...`）。
+- 下载源镜像（与发布 Action 注入的同名参数一致，不传 = 上游默认源）：`BASE_REGISTRY`（基础镜像
+  registry，默认 `docker.io`）、`GOPROXY`（默认 `https://goproxy.cn,direct`）、`NPM_REGISTRY`、
+  `PIP_INDEX_URL`、`APT_PROXY`、`APK_PROXY`、`CARGO_MIRROR_REGISTRY`（`sparse+https://...`）、
+  `RUSTUP_DIST_SERVER`、`RUSTUP_UPDATE_ROOT`。`build.sh` / `build-alpine.sh` 与 compose 从同名环境变量
+  透传这些参数，例如 `BASE_REGISTRY=r.fchscastle.com APK_PROXY=https://r.fchscastle.com/apk ./build-alpine.sh`。
 - `WITH_EXTRA=0`（slim）：无 ffmpeg/streamlink；native 录制与 flvrepair 可用，转码菜单自动隐藏。
 - `WITH_EXTRA=1`（full）：含 ffmpeg + streamlink（Debian 用静态 ffmpeg 7.1；Alpine 用 apk 版本）。
 - 构建上下文由 `deploy/*.Dockerfile.dockerignore` 裁剪（排除 `web/`、`refs/`、`testdata/`、

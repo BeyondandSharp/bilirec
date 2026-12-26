@@ -33,6 +33,12 @@ OUT_DIR="$ROOT/dist"
 # Version embedded in the image (CONFIG-V2 §8); CI overrides with the release tag.
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 
+# Optional download-source mirrors, same names the release Action injects.
+# Unset = upstream defaults (no internal address is hard-coded in the Dockerfiles).
+#   BASE_REGISTRY=r.fchscastle.com APT_PROXY=https://r.fchscastle.com/deb \
+#   PIP_INDEX_URL=https://r.fchscastle.com/simple ./build.sh
+MIRROR_BUILD_ARGS=(BASE_REGISTRY APT_PROXY APK_PROXY NPM_REGISTRY PIP_INDEX_URL GOPROXY CARGO_MIRROR_REGISTRY RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT)
+
 usage() {
     sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
@@ -90,17 +96,23 @@ export_image() {
     local tag="$1" dockerfile="$2" out="$3"; shift 3
     need_docker
     mkdir -p "$OUT_DIR"
+    local build_args=(--build-arg "WITH_EXTRA=$extra" --build-arg "VERSION=$VERSION")
+    local name
+    for name in "${MIRROR_BUILD_ARGS[@]}"; do
+        if [[ -n "${!name:-}" ]]; then
+            build_args+=(--build-arg "$name=${!name}")
+        fi
+    done
     echo "==> 构建 $tag 并导出到 ${out#"$ROOT"/}"
     if [[ $BUILDX -eq 1 ]]; then
         docker buildx build \
             --output "type=docker,dest=$out" \
-            --build-arg "WITH_EXTRA=$extra" \
-            --build-arg "VERSION=$VERSION" \
+            "${build_args[@]}" \
             -t "$tag" \
             -f "$dockerfile" \
             "$ROOT"
     else
-        docker build --build-arg "WITH_EXTRA=$extra" --build-arg "VERSION=$VERSION" -t "$tag" -f "$dockerfile" "$ROOT"
+        docker build "${build_args[@]}" -t "$tag" -f "$dockerfile" "$ROOT"
         docker save -o "$out" "$tag"
         docker rmi "$tag" >/dev/null
     fi
