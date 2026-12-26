@@ -23,6 +23,11 @@ const SEEK_SPAN_MAX_SEC = 90
 const SEEK_SPAN_MIN_SEC = 10
 /** Vertical travel that maps to the full range, even on a short picture box. */
 const VERTICAL_TRAVEL_MIN_PX = 160
+/** Two touch taps inside this window and distance toggle play/pause. */
+const DOUBLE_TAP_MS = 300
+const DOUBLE_TAP_DISTANCE_PX = 60
+/** A press held longer than this is a hold, not a tap. */
+const TAP_MAX_MS = 500
 
 type GestureMode = "seek" | "volume"
 
@@ -30,6 +35,7 @@ type ActiveGesture = {
   pointerId: number
   startX: number
   startY: number
+  startTime: number
   rect: DOMRect
   mode: GestureMode | null
   seekStartSec: number
@@ -63,9 +69,10 @@ function canSetVolume(video: HTMLVideoElement): boolean {
 }
 
 /**
- * Touch gestures on the video picture:
+ * Gestures on the video picture:
  * - horizontal swipe → progress (preview: DVR timeline, playback: media time)
  * - vertical swipe on the right half → volume (the left half is left alone)
+ * - double tap / mouse double-click → play/pause
  *
  * Seeking is committed on release so a drag does not rebuild the preview media
  * engine on every step. Mouse drags are ignored; the picture must have
@@ -100,6 +107,50 @@ export function usePlaybackGestures({
     if (!stage) return
 
     let active: ActiveGesture | null = null
+    let lastTap: { time: number; x: number; y: number } | null = null
+    let lastPointerDownType = ""
+
+    const togglePlayPause = () => {
+      const video = videoRef.current
+      if (!video) return
+      if (video.paused) {
+        void video.play().catch(() => {})
+      } else {
+        video.pause()
+      }
+    }
+
+    const isOnPicture = (target: EventTarget | null, x: number, y: number): boolean => {
+      if (target instanceof Element && target.closest(IGNORE_SELECTOR)) return false
+      const video = videoRef.current
+      if (!video) return false
+      const rect = video.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return false
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+    }
+
+    const registerTap = (event: PointerEvent) => {
+      const prev = lastTap
+      if (
+        prev &&
+        event.timeStamp - prev.time <= DOUBLE_TAP_MS &&
+        Math.hypot(event.clientX - prev.x, event.clientY - prev.y) <= DOUBLE_TAP_DISTANCE_PX
+      ) {
+        lastTap = null
+        togglePlayPause()
+        return
+      }
+      lastTap = { time: event.timeStamp, x: event.clientX, y: event.clientY }
+    }
+
+    // Touch double-tap is detected from tap pairs above; only real mouse
+    // double-clicks use the native event (touch-synthesized dblclick must not
+    // toggle a second time).
+    const onDblClick = (event: MouseEvent) => {
+      if (lastPointerDownType !== "mouse") return
+      if (!isOnPicture(event.target, event.clientX, event.clientY)) return
+      togglePlayPause()
+    }
 
     const resolveSeek = (): Pick<
       ActiveGesture,
@@ -174,6 +225,7 @@ export function usePlaybackGestures({
     }
 
     const onPointerDown = (event: PointerEvent) => {
+      lastPointerDownType = event.pointerType
       if (active) {
         // Second finger: a pinch is not a swipe.
         active = null
@@ -181,24 +233,15 @@ export function usePlaybackGestures({
         return
       }
       if (event.pointerType === "mouse" || !event.isPrimary) return
-      if (event.target instanceof Element && event.target.closest(IGNORE_SELECTOR)) return
+      if (!isOnPicture(event.target, event.clientX, event.clientY)) return
       const video = videoRef.current
       if (!video) return
-      const rect = video.getBoundingClientRect()
-      if (rect.width <= 0 || rect.height <= 0) return
-      if (
-        event.clientX < rect.left ||
-        event.clientX > rect.right ||
-        event.clientY < rect.top ||
-        event.clientY > rect.bottom
-      ) {
-        return
-      }
       active = {
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        rect,
+        startTime: event.timeStamp,
+        rect: video.getBoundingClientRect(),
         mode: null,
         seekStartSec: 0,
         seekMinSec: 0,
@@ -220,6 +263,8 @@ export function usePlaybackGestures({
           active = null
           return
         }
+        // A swipe between two taps breaks the double-tap pair.
+        lastTap = null
       }
       apply(gesture, dx, dy)
     }
@@ -228,7 +273,10 @@ export function usePlaybackGestures({
       const gesture = active
       if (!gesture || gesture.pointerId !== event.pointerId) return
       active = null
-      if (gesture.mode == null) return
+      if (gesture.mode == null) {
+        if (event.timeStamp - gesture.startTime <= TAP_MAX_MS) registerTap(event)
+        return
+      }
       // A swipe is not a tap: keep the portrait tap layer from toggling the chrome.
       event.stopPropagation()
       const video = videoRef.current
@@ -255,11 +303,13 @@ export function usePlaybackGestures({
     stage.addEventListener("pointermove", onPointerMove, true)
     stage.addEventListener("pointerup", onPointerUp, true)
     stage.addEventListener("pointercancel", onPointerCancel, true)
+    stage.addEventListener("dblclick", onDblClick, true)
     return () => {
       stage.removeEventListener("pointerdown", onPointerDown, true)
       stage.removeEventListener("pointermove", onPointerMove, true)
       stage.removeEventListener("pointerup", onPointerUp, true)
       stage.removeEventListener("pointercancel", onPointerCancel, true)
+      stage.removeEventListener("dblclick", onDblClick, true)
     }
   }, [stageRef, videoRef, dvrRef])
 }
