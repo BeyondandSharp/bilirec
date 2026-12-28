@@ -44,6 +44,7 @@ import {
   type PlaybackGestureHudHandle,
 } from "@/components/playback/PlaybackGestureHud"
 import { usePreviewDvr, type PreviewDvrState } from "@/hooks/use-preview-dvr"
+import { useNativePip } from "@/hooks/use-native-pip"
 import { usePlaybackGestures } from "@/hooks/use-playback-gestures"
 import { EventOverlayLayer, type OverlayLayout } from "@/components/playback/EventOverlayLayer"
 import { PlaybackChatList } from "@/components/playback/PlaybackChatList"
@@ -2133,6 +2134,17 @@ export function DanmakuVideoPlayer({
     t,
   ])
 
+  // Touch devices (and browsers without Document PiP) use the video element's
+  // native picture-in-picture: Chrome Android / Safari / Firefox. The stage
+  // stays in the page, only the picture floats; audio-only has no picture.
+  const nativePip = useNativePip({
+    videoRef,
+    enabled: !documentPipSupported && !showAudioOnlyPlayback,
+    onError: () => toast.error(t("playbackPlayer.pipFailed")),
+  })
+  const pipActive = documentPipSupported ? documentPipActive : nativePip.active
+  const pipButtonVisible = documentPipSupported || nativePip.supported
+
   const handleApplySettings = useCallback((next: PlaybackSettingsValue) => {
     setRates(next.rates)
     savePlaybackRates(next.rates)
@@ -2392,7 +2404,7 @@ export function DanmakuVideoPlayer({
             {...(preview || isFlvPlayback ? {} : { src: activeSrc })}
             playsInline
             preload="metadata"
-            disablePictureInPicture
+            disablePictureInPicture={documentPipSupported}
             crossOrigin={renewPlaybackUrl ? "anonymous" : undefined}
             className="h-full w-full touch-none bg-black"
             style={{ objectFit, objectPosition: videoObjectPosition }}
@@ -2556,17 +2568,18 @@ export function DanmakuVideoPlayer({
                         : "w-full gap-1 sm:ml-auto sm:w-auto sm:gap-0.5"
                   )}
                 >
-                  {documentPipSupported ? (
+                  {pipButtonVisible ? (
                     <MediaChromeButton
                       className="bilirec-playback-touch bilirec-playback-pip-spacing shrink-0"
                       noTooltip
                       title={
-                        documentPipActive
-                          ? t("playbackPlayer.pipExit")
-                          : t("playbackPlayer.pipEnter")
+                        pipActive ? t("playbackPlayer.pipExit") : t("playbackPlayer.pipEnter")
                       }
-                      aria-pressed={documentPipActive}
-                      onClick={() => void handleDocumentPipToggle()}
+                      aria-pressed={pipActive}
+                      onClick={() => {
+                        if (documentPipSupported) void handleDocumentPipToggle()
+                        else void nativePip.toggle()
+                      }}
                     >
                       <PictureInPictureIcon className="size-5" weight="bold" />
                     </MediaChromeButton>
